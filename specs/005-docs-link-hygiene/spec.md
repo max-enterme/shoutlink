@@ -26,7 +26,9 @@ status: 完了
 
 `docs/*.md` は 9 本・計 192,188 B。`README.md` と `docs/*.md` の Markdown リンクは **132 本**
 (うち**相対 85 本** / `http(s):` 44 / ページ内アンカー 3)で、現時点で相対リンクの切れは 0。だが**それを確かめる手段が repo に無い**。
-`.github/workflows/ci.yml` が回すのは `npm run typecheck` / `npm test` / `npm run package` の 3 本だけ。
+この feature の計画時点では、`.github/workflows/ci.yml` が回していたのは
+`npm run typecheck` / `npm test` / `npm run package` の 3 本だけだった。
+2026-09-09 に Jenkins へ移行し、現在は AC4 のパイプラインで `check-links` も回している。
 
 ### 説明ページは GitHub Pages のサイトルートで、リンクの形が違う
 
@@ -77,7 +79,7 @@ README・他の md・index.html のいずれからも参照されていない。
 - **含む**:
   - `scripts/check-links.mjs`(新規)と 4 種の検査
   - `tests/check-links.test.ts`(新規)— **子プロセス起動で exit code を見る**回帰テスト
-  - `package.json` の `scripts` と `.github/workflows/ci.yml` への登録
+  - `package.json` の `scripts` への登録と Jenkins の `max/shoutlink` パイプラインでの実行(AC4)
   - `README.md` の一覧表に `install.md` / `stability-research.md` / `004-t1-collect.md` を追加
 - **含まない**:
   - `docs/index.html` の再構成、目次、表のほどき、見た目(**006 の管掌**)

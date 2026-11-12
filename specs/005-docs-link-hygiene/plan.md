@@ -36,10 +36,10 @@ typecheck が落ちる(spec.md D3)。回帰テストは**子プロセスで
 | 層 | 変更 |
 |---|---|
 | `scripts/check-links.mjs` | **新規。**4 種の検査(spec.md AC2)。**第 1 引数で走査ルートを受け、既定は repo ルート。**切れ・孤立の一覧を出して非 0 で終了。**新規依存を足さない** — 既存 `scripts/*.mjs` 5 本と同じく `node:` 組み込みのみ |
-| `tests/check-links.test.ts` | **新規。**冒頭に `/// <reference types="node" />`。一時ディレクトリにフィクスチャを作り、**子プロセスで起動して exit code と出力を見る**。4 種それぞれの壊し方(AC2)と、③の**正例**を固定。あわせて `ci.yml` を `readFileSync` で読み `check-links` の文字列を含むことを固定(AC4) |
+| `tests/check-links.test.ts` | **新規。**冒頭に `/// <reference types="node" />`。一時ディレクトリにフィクスチャを作り、**子プロセスで起動して exit code と出力を見る**。4 種それぞれの壊し方(AC2)と、③の**正例**を固定。CI 定義を直接読む回帰テストは置かない。Jenkins の定義は別リポジトリにあり、このリポジトリのテストからは読めないため(AC4。2026-09-09 に Jenkins へ移行) |
 | `README.md` | 一覧表に `install.md` / `stability-research.md` / `004-t1-collect.md` を追加 |
-| `package.json` | `"check-links": "node scripts/check-links.mjs"` と **devDependencies に `@types/node`**。**`test` script は `vitest run` のまま触らない**(CI へは `ci.yml` の独立ステップで足す) |
-| `.github/workflows/ci.yml` | `check-links` を回す 1 行 |
+| `package.json` | `"check-links": "node scripts/check-links.mjs"` と **devDependencies に `@types/node`**。**`test` script は `vitest run` のまま触らない**。CI では Jenkins の独立した `check-links` stage で回す(2026-09-09 に Jenkins へ移行) |
+| Jenkins の `max/shoutlink` パイプライン | `max-enterme/jenkins-pipelines` の `pipelines/shoutlink.Jenkinsfile` の `check-links` stage が `npm run check-links` を回す(2026-09-09 に Jenkins へ移行) |
 
 ## 依存 / 前提
 
