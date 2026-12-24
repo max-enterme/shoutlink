@@ -35,28 +35,29 @@ feature: docs-link-hygiene
       **一覧表への追記以外で地の文を触らない**
       → **T1 と同じ PR に入れる**(plan.md アプローチ。分けると `test` と CI が赤で残る)
 
-- [x] T3: **回帰テストを置く**(AC2 / AC4)。`tests/check-links.test.ts` を新規に作る。  <!-- #73 -->
+- [x] T3: **回帰テストを置く**(AC2)。`tests/check-links.test.ts` を新規に作る。(2026-09-09 に Jenkins へ移行)  <!-- #73 -->
       **冒頭に `/// <reference types="node" />` を書き、`@types/node` を devDependency に足す**
       (これが無いと `node:fs` / `node:child_process` が TS2307 で落ちる / spec.md D3)。
       **一時ディレクトリにフィクスチャを作り、子プロセスで
       `node scripts/check-links.mjs <fixtureRoot>` を起動して exit code と出力を見る**
       (`.mjs` を import しない)。**出力に違反したパスが含まれることまで見る**(検査の取り違え防止)。
-      固定するのは次の 5 つ。
+      固定するのは次の 4 種の検査と③の正例。
       - ①: 実在しないファイルへの相対リンク → 非 0
       - ②: 実在しないパスを指す `blob/main` URL → 非 0
       - ③: **実在する md + 実在しない見出しアンカー** → 非 0。
         **あわせて正例** — 実在する日本語見出し(`#上限が効かない場合`)が解決される
       - ④: どこからも参照されない md → 非 0
-      - **`ci.yml` に `check-links` があること** — `ci.yml` は YAML なので
-        `readFileSync` で読んで文字列一致を見る。**`tests/manifest.test.ts` は
-        `import … from '../public/manifest.json'`(`resolveJsonModule`)であって
-        fs での直読みではない**ので、前例としてそのまま真似ない
+      - **CI 定義を直接読む回帰テストは置かない**(AC4)。Jenkins の定義は
+        別リポジトリにあり、このリポジトリのテストからは読めないため。
+        以前の `ci.yml` を `readFileSync` で読むテストは、移行時に外した
 
-- [x] T4: **`package.json` と `ci.yml` に登録する**(AC4)。  <!-- #74 -->
+- [x] T4: **`package.json` と Jenkins に登録する**(AC4)。(2026-09-09 に Jenkins へ移行)  <!-- #74 -->
       `"check-links": "node scripts/check-links.mjs"` を足し、
-      `.github/workflows/ci.yml` に**独立したステップ**として 1 行加える。
+      Jenkins の `max/shoutlink` パイプラインで回す。
+      定義は `max-enterme/jenkins-pipelines` の `pipelines/shoutlink.Jenkinsfile` にあり、
+      **独立した `check-links` stage** が `npm run check-links` を実行する。
       **`package.json` の `test` script は `vitest run` のまま触らない** —
-      `test` に混ぜると `npm test` で回ってしまい、`ci.yml` に足す動機と AC4 の回帰が食い違う。
+      `npm test` とリンク検査は Jenkins の別々の stage で回す。
       **`test` の 3 本目が `npm run check-links` なので、登録漏れは `test` 自体が落ちる**
 
 ## 実装フロー(SPEC-OPS §11)
