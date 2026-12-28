@@ -225,6 +225,11 @@ async function main(): Promise<void> {
           ? await replyOnce()
           : await replyLedger.exclusive(event.sourceChannelUrl, async () => {
               await replyLedger.refresh(streamId, event.sourceChannelUrl)
+              // 順番を待っている間にスイッチが OFF になっていたら投稿しない (AC7)
+              if (!isActionAllowed(config.enabled, event.origin)) {
+                log.info('順番を待つ間に自動検知が無効化されたためスキップ', event.sourceChannelUrl)
+                return null
+              }
               return alreadyReplied(event.sourceChannelUrl) ? null : replyOnce()
             })
       if (!element) return
