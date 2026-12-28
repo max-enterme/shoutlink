@@ -29,13 +29,20 @@
   // --- src/detector.ts の normalizeChannelUrl の写し ------------------------
   // **実装と同じ判定にするための写しであって、独自の規則を作らない。**
   // src 側を変えたらここも合わせる(採取結果の意味が変わるため)。
-  const safeDecode = (value) => {
-    try {
-      return decodeURIComponent(value)
-    } catch {
-      return value
-    }
-  }
+  const decodeHandle = (value) =>
+    value.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+      // 壊れた並びは、末尾を最大 3 バイト外して読める先頭部分だけを戻す
+      for (let cut = 0; cut <= 9 && cut < run.length; cut += 3) {
+        const head = run.slice(0, run.length - cut)
+        try {
+          const decoded = decodeURIComponent(head)
+          return /[\s@/?#]/u.test(decoded) ? run : decoded + run.slice(head.length)
+        } catch {
+          // もう 1 バイト外して試す
+        }
+      }
+      return run
+    })
 
   const normalizeChannelUrl = (raw) => {
     if (!raw) return null
@@ -50,8 +57,11 @@
     }
     if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
     if (!/(^|\.)youtube\.com$/.test(url.hostname)) return null
-    const handle = url.pathname.match(/^\/(@[^\s/?#]{1,40})/u)
-    if (handle) return `${YOUTUBE_ORIGIN}/${safeDecode(handle[1])}`
+    const handle = url.pathname.match(/^\/(@[^\s/?#]+)/u)
+    if (handle) {
+      const decoded = decodeHandle(handle[1])
+      return /^@.{1,40}$/u.test(decoded) ? `${YOUTUBE_ORIGIN}/${decoded}` : null
+    }
     const channel = url.pathname.match(/^\/channel\/(UC[\w-]{20,})/)
     if (channel) return `${YOUTUBE_ORIGIN}/channel/${channel[1]}`
     const legacy = url.pathname.match(/^\/(c|user)\/([\w.\-]+)/)

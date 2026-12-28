@@ -50,6 +50,22 @@ describe('normalizeChannelUrl', () => {
     expect(normalizeChannelUrl('/@%E3%81%82')).toBe('https://www.youtube.com/@あ')
   })
 
+  it('長い日本語ハンドルを、% の並びの途中で切らない', () => {
+    const handle = `@${'あ'.repeat(30)}`
+    const expected = `https://www.youtube.com/${handle}`
+    expect(normalizeChannelUrl(`https://www.youtube.com/@${encodeURIComponent(handle.slice(1))}`)).toBe(expected)
+    expect(normalizeChannelUrl(`https://www.youtube.com/${handle}`)).toBe(expected)
+  })
+
+  it('壊れた % が混ざっていても、読める日本語は戻して例外を投げない', () => {
+    expect(normalizeChannelUrl('/@%E3%81%82%zz')).toBe('https://www.youtube.com/@あ%zz')
+    expect(normalizeChannelUrl('/@%E3%81%82%E3%81')).toBe('https://www.youtube.com/@あ%E3%81')
+  })
+
+  it('% で書かれた区切り文字は戻さない(別の URL に化けない)', () => {
+    expect(normalizeChannelUrl('/@a%2Fb%3Fc%20d')).toBe('https://www.youtube.com/@a%2Fb%3Fc%20d')
+  })
+
   it('チャンネル以外の URL は null', () => {
     expect(normalizeChannelUrl('https://www.youtube.com/watch?v=abc')).toBeNull()
     expect(normalizeChannelUrl('https://example.com/@example-channel')).toBeNull()

@@ -28,18 +28,30 @@ const YOUTUBE_ORIGIN = 'https://www.youtube.com'
 export const MAX_NOTICE_TEXT_LENGTH = 300
 
 /**
- * パーセントエンコードを戻す。**壊れていても例外を投げない。**
+ * ハンドルのパーセントエンコードを戻す。**壊れていても例外を投げない。**
+ * 続けて並んだ `%XX` のかたまりごとに戻すので、壊れたものが混ざっていても読める部分は戻る。
  *
  * ⚠️ 2026-08-06 の事故: 素の `decodeURIComponent` が `URIError: URI malformed` を投げ、
  *    パイプライン全体が落ちて投稿されなかった。ハンドルに単独の `%` が含まれると起きる。
  *    ここは「見栄えを整える」だけの処理で、失敗しても元の文字列で困らない。
+ *
+ * 戻すと URL の区切り(`/` `?` `#`)や空白になるものは、別の URL に化けるので戻さない。
  */
-function safeDecode(value: string): string {
-  try {
-    return decodeURIComponent(value)
-  } catch {
-    return value
-  }
+function decodeHandle(value: string): string {
+  return value.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+    // 途中で切れた並び(`%E3%81%82%E3%81`)は、末尾を外して読める先頭部分だけを戻す。
+    // UTF-8 の 1 文字は最長 4 バイトなので、外すのは最大 3 バイトで足りる
+    for (let cut = 0; cut <= 9 && cut < run.length; cut += 3) {
+      const head = run.slice(0, run.length - cut)
+      try {
+        const decoded = decodeURIComponent(head)
+        return /[\s@/?#]/u.test(decoded) ? run : decoded + run.slice(head.length)
+      } catch {
+        // もう 1 バイト外して試す
+      }
+    }
+    return run
+  })
 }
 
 /**
@@ -64,8 +76,13 @@ export function normalizeChannelUrl(raw: string | null | undefined): string | nu
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
   if (!/(^|\.)youtube\.com$/.test(url.hostname)) return null
 
-  const handle = url.pathname.match(/^\/(@[^\s/?#]{1,40})/u)
-  if (handle) return `${YOUTUBE_ORIGIN}/${safeDecode(handle[1])}`
+  // **長さは戻した後の文字数で見る。**`URL` は日本語 1 文字を `%XX` 3 つ(9 文字)にするので、
+  // 戻す前に 40 文字で切ると 5 文字以上のハンドルが `%` の並びの途中で切れて壊れる
+  const handle = url.pathname.match(/^\/(@[^\s/?#]+)/u)
+  if (handle) {
+    const decoded = decodeHandle(handle[1])
+    return /^@.{1,40}$/u.test(decoded) ? `${YOUTUBE_ORIGIN}/${decoded}` : null
+  }
 
   const channel = url.pathname.match(/^\/channel\/(UC[\w-]{20,})/)
   if (channel) return `${YOUTUBE_ORIGIN}/channel/${channel[1]}`
