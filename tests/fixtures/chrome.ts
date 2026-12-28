@@ -40,7 +40,17 @@ function fakeArea(store: FakeStore, areaName: string, listeners: ChangeListener[
         changes[key] = { oldValue: store[key], newValue }
       }
       Object.assign(store, items)
-      for (const fn of listeners) fn(changes, areaName)
+      for (const fn of [...listeners]) fn(changes, areaName)
+    },
+    async remove(keys: string | string[]): Promise<void> {
+      const changes: Record<string, chrome.storage.StorageChange> = {}
+      for (const key of Array.isArray(keys) ? keys : [keys]) {
+        if (!(key in store)) continue
+        changes[key] = { oldValue: store[key] }
+        delete store[key]
+      }
+      if (Object.keys(changes).length === 0) return
+      for (const fn of [...listeners]) fn(changes, areaName)
     },
   } as unknown as chrome.storage.StorageArea
 }

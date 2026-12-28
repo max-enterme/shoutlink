@@ -5,6 +5,7 @@ import type { CommentAuthor } from '../src/comment-detector'
 import type { Directory, DirectoryEntry } from '../src/directory'
 import type { PostLog } from '../src/post-log'
 import { COMMENT_REPLY_INTERVAL_MS } from '../src/post-queue'
+import { createReplyLedger } from '../src/reply-ledger'
 import { DEFAULT_CONFIG } from '../src/config'
 import { FAKE_CHANNEL, FAKE_OTHER_CHANNEL } from './fixtures/live-chat'
 
@@ -49,6 +50,7 @@ type HarnessOptions = Partial<CommentRunnerDeps> & {
 function harness(over: HarnessOptions = {}) {
   const { failOn, ...deps } = over
   let clock = 0
+  const ledger = createReplyLedger({ now: () => clock })
   const posted: string[] = []
   const logs: string[] = []
   let directory: Directory = [entry()]
@@ -64,6 +66,7 @@ function harness(over: HarnessOptions = {}) {
     setPostLog: (next) => {
       postLog = next
     },
+    ledger,
     getCommentTemplate: () => DEFAULT_CONFIG.commentTemplate,
     streamId: STREAM,
     now: () => clock,
@@ -85,6 +88,7 @@ function harness(over: HarnessOptions = {}) {
 
   return {
     runner,
+    ledger,
     posted,
     logs,
     get postLog() {
@@ -153,6 +157,48 @@ describe('createCommentRunner — 投稿までの配線 (AC5 / AC7)', () => {
     await h.runner.idle()
 
     expect(h.postLog).toEqual([])
+  })
+})
+
+describe('createCommentRunner — 200 人を超える配信', () => {
+  const people = Array.from({ length: 201 }, (_, i) => ({
+    url: `https://www.youtube.com/@viewer-${i}`,
+    channelId: `UC${String(i).padStart(22, '0')}`,
+  }))
+
+  it('201 人が同じ順に 2 回コメントしても、返信は 1 人 1 回', async () => {
+    const h = harness()
+    h.setDirectory(people.map((person) => entry(person)))
+    for (let round = 0; round < 2; round += 1) {
+      for (const { channelId } of people) {
+        h.runner.handle(author({ channelId }), 'こんばんは')
+        await h.runner.idle()
+      }
+    }
+    expect(h.posted).toHaveLength(201)
+    // 表示用の履歴は今までどおり 200 件まで
+    expect(h.postLog).toHaveLength(200)
+  })
+
+  it('投稿に失敗した相手は返信済みにしない', async () => {
+    const h = harness({ failOn: () => 'fail' })
+    h.runner.handle(author(), 'こんばんは')
+    await h.runner.idle()
+    expect(h.ledger.records()).toEqual([])
+  })
+
+  it('別のタブが先に返信していたら、順番を待った後で見送る', async () => {
+    const h = harness()
+    const exclusive = h.ledger.exclusive
+    h.ledger.exclusive = async (url, task) => {
+      // 鍵を待っている間に、別のタブの返信が記録された
+      await h.ledger.remember({ url, streamId: STREAM, kind: 'comment', postedAt: h.clock })
+      return exclusive(url, task)
+    }
+    h.runner.handle(author(), 'こんばんは')
+    await h.runner.idle()
+    expect(h.posted).toEqual([])
+    expect(h.logs.some((l) => l.includes('この配信では投稿済み'))).toBe(true)
   })
 })
 

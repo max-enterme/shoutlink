@@ -53,9 +53,15 @@ export type PostRecord = {
 
 export type PostLog = PostRecord[]
 
+/** 抑止の判断に要る分だけ。返信済みの記録([reply-ledger.ts](./reply-ledger.ts))はこれだけを持つ */
+export type ReplyRecord = Pick<PostRecord, 'url' | 'streamId' | 'kind' | 'postedAt'>
+
 const STORAGE_KEY = 'ytRedirectPin.postLog'
 
-/** 保存件数の上限。古いものから捨てる */
+/**
+ * 保存件数の上限。古いものから捨てる。**これは設定画面に出す履歴の件数。**
+ * 再投稿の抑止はこの件数に縛られない([reply-ledger.ts](./reply-ledger.ts) が別に覚えている)。
+ */
 export const POST_LOG_MAX_ENTRIES = 200
 /**
  * これより古い記録は捨てる。配信は長くても数時間で終わり、配信 ID が空のときの窓も 6 時間なので 7 日あれば十分。
@@ -239,16 +245,16 @@ export function findLastPost(log: PostLog, url: string, kind: PostKind): PostRec
  * `findPostInStream` は `streamId` が空だと必ず `undefined` を返すため、
  * これが無いと配信 ID が取れない側の抑止が丸ごと外れる。
  */
-export function findReplyBlocker(
-  log: PostLog,
+export function findReplyBlocker<T extends ReplyRecord>(
+  log: readonly T[],
   params: { streamId: string; url: string; now: number; blockedBy: readonly PostKind[] },
-): PostRecord | undefined {
+): T | undefined {
   const key = postLogKey(params.url)
   const sameChannel = log.filter(
     (entry) => postLogKey(entry.url) === key && params.blockedBy.includes(entry.kind),
   )
   const floorMs = UNKNOWN_STREAM_WINDOW_SEC * 1000
-  const withinFloor = (entry: PostRecord): boolean => params.now - entry.postedAt < floorMs
+  const withinFloor = (entry: ReplyRecord): boolean => params.now - entry.postedAt < floorMs
 
   if (params.streamId) {
     return sameChannel.find(
@@ -265,18 +271,18 @@ export function findReplyBlocker(
 }
 
 /** リダイレクト返礼の抑止 (AC1)。数えるのはリダイレクト返礼の記録だけ(AC3: 非対称の後半) */
-export function findRedirectReplyBlocker(
-  log: PostLog,
+export function findRedirectReplyBlocker<T extends ReplyRecord>(
+  log: readonly T[],
   params: { streamId: string; url: string; now: number },
-): PostRecord | undefined {
+): T | undefined {
   return findReplyBlocker(log, { ...params, blockedBy: ['redirect'] })
 }
 
 /** コメント返しの抑止 (004 / AC7 / AC8)。種別を問わず数える(非対称の前半) */
-export function findCommentReplyBlocker(
-  log: PostLog,
+export function findCommentReplyBlocker<T extends ReplyRecord>(
+  log: readonly T[],
   params: { streamId: string; url: string; now: number },
-): PostRecord | undefined {
+): T | undefined {
   return findReplyBlocker(log, { ...params, blockedBy: ['redirect', 'comment'] })
 }
 
@@ -324,6 +330,7 @@ export async function savePostLog(log: PostLog): Promise<void> {
   if (area) await area.set({ [STORAGE_KEY]: normalizePostLog(log) })
 }
 
+/** 表示用の履歴だけを消す。「履歴を消す」は `clearReplyHistory`(返信済みの記録も消す)を使う */
 export async function clearPostLog(): Promise<void> {
   const area = getLocalStorageArea()
   if (area) await area.set({ [STORAGE_KEY]: [] })

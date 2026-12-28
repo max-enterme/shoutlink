@@ -36,7 +36,8 @@ import {
   rememberPost,
   savePostLog,
 } from './post-log'
-import type { PostLog } from './post-log'
+import type { PostLog, PostRecord, ReplyRecord } from './post-log'
+import { createReplyLedger } from './reply-ledger'
 import { createSelfEchoGuard } from './self-echo'
 import { createTestSendHandler, parseTestSendRequest } from './test-send'
 import type { Config, RedirectEvent } from './types'
@@ -64,6 +65,9 @@ async function main(): Promise<void> {
   // 抑止の記録をメモリだけに持っていると、そのたびに白紙に戻って再投稿していた (2026-08-06)。
   const streamId = guard('配信 ID の取得', () => currentStreamId(), '')
   let postLog: PostLog = await guardAsync('投稿履歴の読み込み', loadPostLog, [])
+  // 履歴は表示用で 200 件まで。**201 人目から先に返信した相手を忘れない**ように、別に覚えておく
+  const replyLedger = createReplyLedger({ onError: (message, error) => log.warn(message, error) })
+  await replyLedger.load(postLog)
   // **同じ URL への投稿が重なって走らないための歯止め** (AC1 / AC13)。
   // `postLog` は投稿できたときだけ記録するので、`await postMessage(...)` の間に同じ通知が
   // もう一度来ると 2 件目が素通りしてしまう。ここで同期的に枠を取る
@@ -84,6 +88,7 @@ async function main(): Promise<void> {
       postLog = next
       void guardAsync('投稿履歴の保存', () => savePostLog(postLog), undefined)
     },
+    ledger: replyLedger,
     getCommentTemplate: () => config.commentTemplate,
     streamId,
     // **固定はしない (AC6)。**投稿だけを渡す
@@ -114,7 +119,10 @@ async function main(): Promise<void> {
   //    リセットする(`isPostLogCleared`)。
   onPostLogChanged((next) => {
     postLog = next
-    if (isPostLogCleared(next)) selfEcho.reset()
+    if (isPostLogCleared(next)) {
+      selfEcho.reset()
+      replyLedger.forgetAll()
+    }
   })
 
   onConfigChanged((next) => {
@@ -125,6 +133,21 @@ async function main(): Promise<void> {
     guard('コメント検知の切り替え', () => syncCommentDetector(next.commentReplyEnabled), undefined)
     log.info('設定を更新した', next)
   })
+
+  /** この配信でこの相手に返礼済みか。済んでいればログを出して true */
+  const alreadyReplied = (url: string): boolean => {
+    // 履歴を先に見る(文面が残っているので、ログで切り分けやすい)
+    const blocker = findRedirectReplyBlocker<PostRecord | ReplyRecord>(
+      [...postLog, ...replyLedger.records()],
+      { streamId, url, now: Date.now() },
+    )
+    if (!blocker) return false
+    log.info('この配信では投稿済みのためスキップ', url, {
+      前回: new Date(blocker.postedAt).toLocaleString(),
+      文面: 'text' in blocker ? blocker.text : '(履歴からは消えている)',
+    })
+    return true
+  }
 
   /**
    * 自動検知・手動トリガーの共通パイプライン。
@@ -152,20 +175,7 @@ async function main(): Promise<void> {
       return
     }
     // AC1 / AC6: 同じ配信・同じ相手への抑止。**手動トリガーは対象外** — 人が押した時点で意思表示
-    if (event.origin !== 'manual') {
-      const blocker = findRedirectReplyBlocker(postLog, {
-        streamId,
-        url: event.sourceChannelUrl,
-        now: Date.now(),
-      })
-      if (blocker) {
-        log.info('この配信では投稿済みのためスキップ', event.sourceChannelUrl, {
-          前回: new Date(blocker.postedAt).toLocaleString(),
-          文面: blocker.text,
-        })
-        return
-      }
-    }
+    if (event.origin !== 'manual' && alreadyReplied(event.sourceChannelUrl)) return
 
     // AC13 / AC6: チャットの入力欄は 1 つしかないので、手動トリガーでも見る。
     // ここで枠を取っておかないと `begin` していないのに `finally` の `end` が走り、
@@ -174,7 +184,8 @@ async function main(): Promise<void> {
       log.info('他の投稿が進行中のためスキップ', event.sourceChannelUrl)
       return
     }
-    try {
+    /** 文面を作って投稿し、できたら記録する。固定する要素を返す */
+    const replyOnce = async (): Promise<HTMLElement | null> => {
       // 辞書に呼び名があればそれを使う。無ければ検知した表示名のまま。
       // 自由文も同じく**ここで辞書から解決してから**純関数の `compose` へ渡す
       // (`composer.ts` は辞書を知らないままでいる)
@@ -191,7 +202,7 @@ async function main(): Promise<void> {
       const posted = await postMessage(text)
       if (posted.status !== 'posted') {
         log.warn('投稿に失敗した:', posted.reason)
-        return
+        return null
       }
 
       // 要素は投稿できて初めて分かる (AC10 の 1 枚目)
@@ -199,12 +210,31 @@ async function main(): Promise<void> {
 
       // **投稿できたときだけ**履歴に残す。次回の起動はここから抑止を組み立てる。
       // 失敗した回まで残すと、投稿できていないのに抑止だけ効いてしまう。
-      postLog = rememberPost(postLog, makePostRecord(event, text, { streamId, postedAt: Date.now() }))
+      const record = makePostRecord(event, text, { streamId, postedAt: Date.now() })
+      postLog = rememberPost(postLog, record)
       void guardAsync('投稿履歴の保存', () => savePostLog(postLog), undefined)
+      await replyLedger.remember(record)
+      return posted.element
+    }
 
-      if (!posted.element) return
+    try {
+      // 自動検知は、別のタブと同じ相手へ重ねて投稿しないように 1 つずつ走らせ、
+      // 順番が来た時点でもう一度確かめる。手動トリガーは人が押しているのでそのまま投稿する
+      const element =
+        event.origin === 'manual'
+          ? await replyOnce()
+          : await replyLedger.exclusive(event.sourceChannelUrl, async () => {
+              await replyLedger.refresh(streamId, event.sourceChannelUrl)
+              // 順番を待っている間にスイッチが OFF になっていたら投稿しない (AC7)
+              if (!isActionAllowed(config.enabled, event.origin)) {
+                log.info('順番を待つ間に自動検知が無効化されたためスキップ', event.sourceChannelUrl)
+                return null
+              }
+              return alreadyReplied(event.sourceChannelUrl) ? null : replyOnce()
+            })
+      if (!element) return
 
-      const result = await pin(posted.element, config.pinMode)
+      const result = await pin(element, config.pinMode)
       log.info('固定結果:', result)
     } finally {
       // 投稿に失敗しても解放する (AC1)。次に検知したときにもう一度試せるように
@@ -373,6 +403,7 @@ async function main(): Promise<void> {
     // 「この配信で誰に投稿済みか」の土台。streamId が空だと同一配信の判定ができない
     streamId: streamId || '(不明)',
     postLog: postLog.length,
+    replied: replyLedger.records().length,
     showManualTrigger: config.showManualTrigger,
     // 「ON にしたのに動かない」の切り分け用。**辞書側のフラグが 0 件なら何も起きない** (AC13)
     commentReplyEnabled: config.commentReplyEnabled,

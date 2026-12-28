@@ -199,3 +199,45 @@ describe('008: history exclusions', () => {
     expect(hits[0].text).toBe('クールダウン')
   })
 })
+
+describe('配布 ZIP の説明書 (INSTALL.txt)', () => {
+  const script = scriptFiles['../scripts/package.mjs']
+  const install = script.slice(script.indexOf('const INSTALL = `'), script.indexOf('const files = '))
+  const updateSection = install.slice(install.indexOf('■ 新しい版に入れ替えるとき'))
+  const optionsHtml = publicFiles['../public/options.html']
+  const optionsTs = Object.entries(srcFiles).find(([path]) => key(path) === 'src/options/options.ts')?.[1] ?? ''
+
+  it('更新は、拡張を消さずに同じフォルダへ上書きする手順になっている', () => {
+    expect(updateSection).toContain('削除しないでください')
+    expect(updateSection).toContain('上書き')
+    expect(updateSection).toContain('↻')
+    // 番号付きの手順の中に「削除する」が残っていない(消すと辞書と履歴も消える)
+    expect(updateSection).not.toMatch(/^\d\..*削除する/m)
+    expect(install).not.toContain('先に古い方を削除')
+  })
+
+  it('案内しているスイッチ・タブ・ボタンの名前が、今の設定画面に実在する', () => {
+    const labels = ['リダイレクト返礼を使う', 'コメント返しを使う', '基本設定', '辞書', '保存']
+    for (const label of labels) {
+      expect(install, `INSTALL.txt に「${label}」が無い`).toContain(`「${label}」`)
+      expect(optionsHtml, `設定画面に「${label}」が無い`).toContain(label)
+    }
+    expect(install).toContain('「コメントに反応する」')
+    expect(optionsTs).toContain('コメントに反応する')
+    for (const old of ['リダイレクトを自動検知して投稿する', 'コメントに反応して投稿する', '▸']) {
+      expect(install, `古い画面の「${old}」が残っている`).not.toContain(old)
+    }
+  })
+
+  it('書き出しのコマンドは、待った後に copy を直接呼ばない(Console では undefined になる)', () => {
+    const files = { ...docFiles, '../scripts/package.mjs': install }
+    let found = 0
+    for (const [path, content] of Object.entries(files)) {
+      if (!content.includes('chrome.storage.sync.get(null)')) continue
+      found += 1
+      expect(content, key(path)).toContain('const toClipboard = copy')
+      expect(content, key(path)).not.toMatch(/=>\s*copy\(/)
+    }
+    expect(found).toBeGreaterThanOrEqual(3)
+  })
+})

@@ -37,9 +37,10 @@ npm run build
 `dist/` は `.gitignore` 済みで、コミットされない。
 
 ⚠ **出力先は常にリポジトリ本体の `dist/` 1 か所。**git worktree で作業していても、そこへ出る。
-Chrome の「パッケージ化されていない拡張機能を読み込む」は**読み込んだフォルダのパスで拡張 ID が決まる**ので、
-出力先が枝分かれすると ID が変わって**設定・呼び名の辞書・投稿履歴が引き継がれない**
-(古い方を消し忘れると、両方が動いて同じ相手へ 2 回投稿する)。
+0.3.0 以降は `manifest.json` の `key` で拡張 ID が決まるので、**フォルダを変えても ID は同じで、保存も残る**
+(2026-12-29 に実物の Chromium で確認)。ただし読み込まれるのは最後に選んだフォルダだけなので、
+出力先が枝分かれすると**直したつもりの古いビルドが動き続ける**。`key` の無い 0.2.0 以前は
+フォルダのパスで ID が決まり、場所を変えると設定・呼び名の辞書・投稿履歴が引き継がれない。
 固定してあるおかげで、どこで作業していても Chrome 側は ⟳ とチャットの再読み込みだけで済む。
 **どのビルドが載っているかは起動ログの `build`(ビルド時刻)で見分ける。**
 別の場所へ出したいときだけ環境変数 `SHOUTLINK_DIST_DIR` を置く。
@@ -254,7 +255,7 @@ content script が注入されるのは **Studio のライブ管制室のチャ�
 | `ifEmpty` なのに既存の固定を消した | — | `pinnedBanner` が外れていて「固定なし」と誤判定した。当面 `off` にする |
 | リダイレクトを受けたのに何も起きない | `投稿する (auto)` が出ない | 通知ノードを検出できていない。T1 の DOM 採取へ |
 | チャットを開き直すたびに同じ相手へ投稿する | `起動した {...}` に `streamId` / `postLog` が**無い** | **古いビルドが動いている。**`npm run build` → `chrome://extensions` の ⟳ → チャットのリロード。読み込んでいるフォルダが目的の `dist/` かも確認する |
-| 同上 | `起動した {... postLog: 0}` のまま増えない | 投稿履歴が保存できていない。`投稿履歴の保存 で例外:` が出ていないか見る |
+| 同上 | `起動した {... replied: 0}` のまま増えない | 返信済みの記録が保存できていない。`返信済みの記録を保存できなかった` が出ていないか見る(容量の上限など) |
 | 同上 | `起動した {... streamId: '(不明)'}` | 配信 ID を取れていない(`v=` も親フレームの URL も読めない)。この場合は「同じ配信か」を判定できないので、履歴に対して 6 時間の下限をかけて抑止する。ポップアウト (`?is_popout=1&v=...`) を使えば確実に取れる |
 | 投稿はされるが `固定結果: unavailable` | `メニューに「固定」項目が見つからない` | メニューは開けているが「固定」ラベルが無い。**対象が既に固定済みなら「固定を解除」しか出ない**(これは `pinned` として扱う)。それ以外は `PIN_MENU_LABELS` が外れている |
 | 投稿されない・`この配信では投稿済みのためスキップ` | 同左(前回の文面と時刻が出る) | **抑止が効いている。**同じ配信で同じ相手には 1 回だけ。もう一度出すならオプションの投稿履歴を消す |
@@ -439,22 +440,27 @@ shoutlink-0.3.0-store.zip
 
    **控えかた / 書き戻しかた。** 設定ページは拡張オリジンで動くので、その DevTools から
    ストレージを丸ごと出し入れできる(`storage` 権限は既にある)。保存先は
-   `ytRedirectPin.config` が `sync`、`ytRedirectPin.directory` と `ytRedirectPin.postLog` が
+   `ytRedirectPin.config` が `sync`、`ytRedirectPin.directory` と `ytRedirectPin.postLog` と `ytRedirectPin.replied …` が
    `local` だが、**`get(null)` で全部取れるのでキーを覚える必要はない。**
 
    ```js
    // ① 旧版の設定ページ (chrome-extension://<旧 ID>/options.html) の DevTools コンソール
-   Promise.all([chrome.storage.local.get(null), chrome.storage.sync.get(null)])
-     .then(([local, sync]) => copy(JSON.stringify({ local, sync })))
+   {
+     const toClipboard = copy // 待った後では copy が使えないので、先に控えておく
+     Promise.all([chrome.storage.local.get(null), chrome.storage.sync.get(null)])
+       .then(([local, sync]) => toClipboard(JSON.stringify({ local, sync })))
+   }
    // → クリップボードに入った JSON をファイルへ保存しておく
 
    // ② 旧版を削除 → ストア版を入れる → ストア版の設定ページの DevTools コンソール
-   const saved = /* ① の JSON を貼る */
-   Promise.all([chrome.storage.local.set(saved.local), chrome.storage.sync.set(saved.sync)])
-     .then(() => location.reload())
+   {
+     const saved = /* ① の JSON を貼る */
+     Promise.all([chrome.storage.local.set(saved.local), chrome.storage.sync.set(saved.sync)])
+       .then(() => location.reload())
+   }
    ```
 
-   ⚠️ **投稿履歴 (`ytRedirectPin.postLog`) も一緒に書き戻す。** 捨てると再投稿の抑止が白紙になり、
+   ⚠️ **投稿履歴 (`ytRedirectPin.postLog`) と返信済みの記録 (`ytRedirectPin.replied …`) も一緒に書き戻す。** 捨てると再投稿の抑止が白紙になり、
    同じ配信で既に返礼した相手へもう一度投稿しうる。
 3. **移行手順の文言の置き場** — **自分用の手順なので掲載文には書かない。**
    要るのは、**デベロッパーモード版を入れている人に「先に旧版を削除する」「設定は引き継がれない」を
@@ -534,7 +540,9 @@ shoutlink-0.3.0-store.zip
 | `src/channel-id.ts` | チャンネルページから照合用の `UC…` を取り出す。**設定画面からしか呼ばない** (チャット画面では通信しない) |
 | `src/composer.ts` | テンプレート差し込み (`{name}` `{url}` `{msg}`) |
 | `src/directory.ts` | 相手ごとの辞書 (`chrome.storage.local`)。呼び名 / リダイレクト返礼用の自由文 (`message`) / **コメントに反応するか (`replyToComment`)** / **コメント返し用の自由文 (`commentMessage`)** / **照合用のチャンネル ID (`channelId`)**。**端末間で同期しない。**`sync` からは 1 度だけ引き継ぐ(`sync` 側は消さない) |
-| `src/post-log.ts` | 投稿履歴 (`chrome.storage.local`)。**リロードをまたいで再投稿を止める土台。**誰に・何を・いつ・どの配信で・**どちらの種別で** (リダイレクト返礼 / コメント返し)。抑止の判定 (`findRedirectReplyBlocker` / `findCommentReplyBlocker`) もここに置く。**同じ配信で同じ相手には 1 回。配信 ID が空なら 6 時間の窓** (006 / AC1・AC2) |
+| `src/post-log.ts` | 投稿履歴 (`chrome.storage.local`)。**リロードをまたいで再投稿を止める土台。**誰に・何を・いつ・どの配信で・**どちらの種別で** (リダイレクト返礼 / コメント返し)。抑止の判定 (`findRedirectReplyBlocker` / `findCommentReplyBlocker`) もここに置く。**同じ配信で同じ相手には 1 回。配信 ID が空なら 6 時間の窓** (006 / AC1・AC2)。**表示用なので種別ごと 200 件まで** |
+| `src/reply-ledger.ts` | 返信済みの相手の記録 (`chrome.storage.local`)。**200 件で押し出される履歴とは別に、抑止の判定に使う。**1 返信 = 1 キー(2 つのタブが同時に書いても消し合わない)。7 日・種別ごと 10,000 件まで。「履歴を消す」で一緒に消える |
+| `src/graphemes.ts` | 文字列を見た目の 1 文字に分ける。文面を削るとき、絵文字や濁点の途中で切らないため |
 | `src/in-flight.ts` | 同じ相手への投稿がいま走っているかの目印 (`begin` / `end` / `isBusy`)。**入力欄が 1 つしかないことへの手当て**で、失敗しても `end` する (006 / AC1・AC13) |
 | `src/test-send.ts` | 設定画面からのテスト送信の本体。**投稿履歴に触れず**(消費しない)、開いているチャットのタブへ実際に投稿する (006 / AC7〜AC13) |
 | `src/poster.ts` | チャット入力欄への投稿と、投稿した自分のメッセージ要素の特定 |

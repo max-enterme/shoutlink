@@ -15,6 +15,26 @@ describe('parseManualInput', () => {
     expect(parseManualInput(' @example-channel ')?.sourceChannelUrl).toBe(FAKE_CHANNEL.url)
   })
 
+  it.each([
+    ['@れいのチャンネル', '@れいのチャンネル'],
+    ['https://www.youtube.com/@れいのチャンネル', '@れいのチャンネル'],
+    [`https://www.youtube.com/@${encodeURIComponent('れいのゲーム実況チャンネル')}/live`, '@れいのゲーム実況チャンネル'],
+    ['https://www.youtube.com/@%E3%82%8C%E3%81%84?si=abc', '@れい'],
+    ['https://www.youtube.com/@100%', '@100%'],
+  ])('日本語や記号のハンドルは、URL ではなくハンドルだけを名前にする: %s', (raw, handle) => {
+    expect(parseManualInput(raw)).toEqual({
+      sourceChannelUrl: `https://www.youtube.com/${handle}`,
+      sourceChannelName: handle,
+    })
+  })
+
+  it('旧形式の URL とチャンネル ID の名前は今までどおり', () => {
+    expect(parseManualInput('https://www.youtube.com/c/Example')?.sourceChannelName).toBe('Example')
+    expect(
+      parseManualInput(`https://www.youtube.com/channel/${FAKE_CHANNEL.channelId}`)?.sourceChannelName,
+    ).toBe(FAKE_CHANNEL.channelId)
+  })
+
   it('チャンネル URL でなければ null', () => {
     expect(parseManualInput('こんにちは')).toBeNull()
     expect(parseManualInput('https://www.youtube.com/watch?v=abc')).toBeNull()

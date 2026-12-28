@@ -8,7 +8,7 @@
  * 自動検知と手動トリガーは**同じ RedirectEvent を作って同じパイプラインに流す**。
  * 投稿・固定の分岐を 2 系統に増やさない。
  */
-import { normalizeChannelUrl } from './detector'
+import { handleFromChannelUrl, normalizeChannelUrl } from './detector'
 import { log } from './log'
 import type { RedirectEvent } from './types'
 
@@ -26,10 +26,8 @@ export function parseManualInput(raw: string): ManualInput | null {
   const url = normalizeChannelUrl(raw)
   if (!url) return null
 
-  const handle = url.match(/\/(@[\w.\-]+)$/)
-  const legacy = url.match(/\/(?:c|user)\/([\w.\-]+)$/)
   const channelId = url.match(/\/channel\/(UC[\w-]+)$/)
-  const name = handle?.[1] ?? legacy?.[1] ?? channelId?.[1] ?? url
+  const name = channelId?.[1] ?? handleFromChannelUrl(url)
 
   return { sourceChannelUrl: url, sourceChannelName: name }
 }

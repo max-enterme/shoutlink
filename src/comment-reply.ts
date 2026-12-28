@@ -12,7 +12,7 @@ import { composeText } from './composer'
 import { findEntryByChannelId, resolveCommentDisplayName, resolveCommentMessage } from './directory'
 import type { Directory, DirectoryEntry } from './directory'
 import { findCommentReplyBlocker } from './post-log'
-import type { PostLog, PostRecord } from './post-log'
+import type { ReplyRecord } from './post-log'
 import type { CommentAuthor } from './comment-detector'
 
 /** 出さない理由。**そのまま診断ログに出す**(無言で捨てない) */
@@ -28,7 +28,7 @@ export type CommentReplySkip =
   /** 該当はあるがフラグが OFF (AC2) */
   | { reason: 'コメントに反応しない設定' }
   /** 同じ配信で投稿済み (AC7 / AC8)。種別を問わない */
-  | { reason: 'この配信では投稿済み'; blocker: PostRecord }
+  | { reason: 'この配信では投稿済み'; blocker: ReplyRecord }
 
 export type CommentReplyDecision =
   | { action: 'post'; entry: DirectoryEntry; text: string }
@@ -39,7 +39,7 @@ export type DecideParams = {
   /** コメントの本文。**照合には使わない** — 自分の投稿と一致するかを見るだけ (AC10) */
   messageText: string
   directory: Directory
-  postLog: PostLog
+  postLog: readonly ReplyRecord[]
   /** コメント返しのテンプレート (AC5) */
   commentTemplate: string
   streamId: string
