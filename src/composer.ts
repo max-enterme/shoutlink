@@ -2,6 +2,7 @@
  * テンプレート + RedirectEvent → 投稿文 (AC2 / AC5)。
  * DOM に触らない純関数。
  */
+import { splitGraphemes } from './graphemes'
 import type { RedirectEvent } from './types'
 
 /**
@@ -67,39 +68,78 @@ function render(template: string, values: TemplateValues): string {
   )
 }
 
-/** 自由文を `keep` コードポイントまで縮めて「…」を付ける */
-function ellipsize(chars: string[], keep: number): string {
-  return `${chars.slice(0, keep).join('')}…`
-}
-
 /**
- * 「…」を付けて上限に収まる、自由文の**最長**の長さ(コードポイント数)を返す。
- * `MIN_KEPT_MESSAGE_LENGTH` 以上残せなければ `-1`(= 自由文ごと落とす / AC4)。
+ * 「…」を付けて上限に収まる、`text` の**最長**の先頭部分を返す(「…」は含まない)。
+ * 1 文字も残せなければ `null`。**見た目の 1 文字の途中では切らない。**
  *
  * ⚠️ **削る量を算術で見積もらない。** 上限は UTF-16 コードユニットで数えるのに、削る単位は
- *    コードポイントで、**絵文字では 1 : 2 にずれる。**見積もると過剰に削り、70 字残せる自由文が
- *    丸ごと落ちる(AC4 違反)。テンプレートが `{msg}` を複数回持てば 1 : n にもなる。
+ *    見た目の 1 文字で、絵文字では 1 : 2 以上にずれる。テンプレートが同じ値を複数回使えば
+ *    さらに 1 : n になる。見積もると過剰に削ったり、逆に足りずに URL が切れたりする。
  *    **実際に組み立てた長さ**で決める。出力長は残す長さに対して単調非減少なので二分探索でよい。
  */
-function longestFittingMessage(
-  chars: string[],
+function longestFittingPrefix(
+  text: string,
   maxLength: number,
   build: (kept: string) => string,
-): number {
-  let lo = MIN_KEPT_MESSAGE_LENGTH
-  // 全部残す形は既に収まらないと分かっている(呼び出し元が `full` で確認済み)ので 1 つ手前から
+): string | null {
+  const chars = splitGraphemes(text)
+  const prefix = (count: number): string => chars.slice(0, count).join('')
+  let lo = 1
+  // 全部残す形は既に収まらないと分かっている(呼び出し元が確認済み)ので 1 つ手前から
   let hi = chars.length - 1
-  let best = -1
+  let best: string | null = null
   while (lo <= hi) {
     const mid = (lo + hi) >> 1
-    if (build(ellipsize(chars, mid)).length <= maxLength) {
-      best = mid
+    const kept = prefix(mid)
+    if (build(`${kept}…`).length <= maxLength) {
+      best = kept
       lo = mid + 1
     } else {
       hi = mid - 1
     }
   }
   return best
+}
+
+/** 上限までの先頭部分。**見た目の 1 文字の途中では切らない**ので、上限より短くなることがある */
+function truncate(text: string, maxLength: number): string {
+  let out = ''
+  for (const char of splitGraphemes(text)) {
+    if (out.length + char.length > maxLength) break
+    out += char
+  }
+  return out
+}
+
+/**
+ * 最終手段: 文を後ろから削る。**URL は途中で切らず、少なくとも 1 つは残す。**
+ *
+ * - 先頭の `{url}` までが上限に収まる → 今までどおり末尾を切る。
+ *   2 つ目以降の `{url}` の途中に当たったら、その URL は丸ごと落とす
+ * - 収まらない → 先頭の `{url}` の**手前の文**を削って「文… URL」にする
+ * - URL 自体が上限より長い → 途中で切れたリンクは開けないので、URL を落として文だけにする
+ */
+function truncateKeepingUrl(template: string, values: TemplateValues, maxLength: number): string {
+  const full = render(template, values)
+  const { url } = values
+  const placeholders = url ? [...template.matchAll(/\{url\}/g)].map((match) => match.index) : []
+  if (placeholders.length === 0) return truncate(full, maxLength)
+
+  if (url.length > maxLength) return truncate(render(template, { ...values, url: '' }), maxLength)
+
+  for (const [order, index] of placeholders.entries()) {
+    const end = render(template.slice(0, index + '{url}'.length), values).length
+    if (end <= maxLength) continue
+    if (order === 0) {
+      const lead = render(template.slice(0, index), values)
+      const kept = truncate(lead, maxLength - url.length - '… '.length).trimEnd()
+      return kept ? `${kept}… ${url}` : url
+    }
+    const start = end - url.length
+    if (start < maxLength) return truncate(full, start).trimEnd()
+    break
+  }
+  return truncate(full, maxLength)
 }
 
 export type ComposeOptions = {
@@ -130,8 +170,9 @@ export type ComposeTarget = {
  *
  * - 差し込みは 1 パスで行う。値の中に `{url}` のような文字列が含まれても再展開しない (AC9)。
  * - 未知のプレースホルダ(`{foo}`)はそのまま残す。
- * - 上限を超える場合、**自由文 → 表示名 → 末尾**の順に削る (AC3)。
- *   自由文か表示名を削って収まるなら URL は壊れない。末尾切りは両方削っても収まらないときだけ。
+ * - 上限を超える場合、**自由文 → 表示名 → 文の後ろ**の順に削る (AC3)。
+ *   文を削るのは自由文と表示名を削っても収まらないときだけで、**そのときも URL は途中で切らない**
+ *   (`truncateKeepingUrl`)。どの段でも見た目の 1 文字の途中では切らない。
  *
  * ⚠️ **リダイレクト返礼とコメント返しで規則を分けない。**004 が足したのは
  *    「`RedirectEvent` ではなく `{ name, url }` を受ける」ことと、`{msg}` に渡す値を
@@ -153,36 +194,28 @@ export function composeText(
 
   // --- 1. 自由文を削る (AC3) ---------------------------------------------
   // 溢れる主因は自由文側。利用者が自分で書いたものより、相手の名前が消えるほうが事故として大きい。
-  let current = full
   if (message) {
-    // **コードポイント単位**で切り出す (AC4)。`slice` はサロゲートペアの中間で切れるため、
-    // 末尾が絵文字の自由文で壊れた文字 (U+FFFD) が投稿される。自由文は絵文字が入るのが普通
-    const chars = Array.from(message)
     const build = (kept: string): string => render(template, { name, url, message: kept })
-    const keep = longestFittingMessage(chars, maxLength, build)
-    if (keep >= MIN_KEPT_MESSAGE_LENGTH) return build(ellipsize(chars, keep))
+    const kept = longestFittingPrefix(message, maxLength, build)
+    if (kept !== null && Array.from(kept).length >= MIN_KEPT_MESSAGE_LENGTH) return build(`${kept}…`)
 
     // 10 字未満しか残せない → **自由文ごと落として**次の段へ (AC4)。
     // 落とした形は AC2(自由文が未登録のとき)と同じになる
-    current = render(template, { name, url, message: '' })
+    const current = render(template, { name, url, message: '' })
     if (current.length <= maxLength) return current
   }
 
-  // --- 2. 超過分を表示名から削る(自由文が入る前からの挙動) ----------------
-  // ここは `slice`(UTF-16)のまま。**AC11「`{msg}` を含まないテンプレートの出力が
-  // 現状と 1 文字も変わらない」**を守るため、既存の削り方に手を入れない。
+  // --- 2. 表示名を削る ------------------------------------------------------
+  // **組み立てた長さで決める**ので、`{name}` を何回使う文面でも必要な分だけ短くなる。
   //
   // 自由文は**この時点で必ず落ちている** — 少しでも残せるなら上で return しているため。
   // 「縮めた自由文を残したまま表示名を削る」経路は存在しないので `''` を直接渡す
-  const over = current.length - maxLength
-  if (name.length > over) {
-    const shortened = `${name.slice(0, Math.max(1, name.length - over - 1))}…`
-    const retried = render(template, { name: shortened, url, message: '' })
-    if (retried.length <= maxLength) return retried
-  }
+  const buildWithName = (kept: string): string => render(template, { name: kept, url, message: '' })
+  const keptName = longestFittingPrefix(name, maxLength, buildWithName)
+  if (keptName !== null) return buildWithName(`${keptName}…`)
 
-  // --- 3. 末尾を切る(最終手段。**ここでは URL が壊れうる** — 現状どおり) ---
-  return current.slice(0, maxLength)
+  // --- 3. 文を後ろから削る(最終手段。**URL は途中で切らない**) -------------
+  return truncateKeepingUrl(template, { name, url, message: '' }, maxLength)
 }
 
 /**

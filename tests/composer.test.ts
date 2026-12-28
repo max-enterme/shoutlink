@@ -64,9 +64,116 @@ describe('compose', () => {
     expect(text).toContain(FAKE_CHANNEL.url)
   })
 
-  it('表示名を削っても収まらない場合は末尾を切る', () => {
+  it('表示名を削っても収まらない場合は、文を削ってリンクを残す', () => {
     const text = compose(`${'x'.repeat(300)}{url}`, event, { maxLength: 50 })
+    expect(text).toBe(`${'x'.repeat(50 - FAKE_CHANNEL.url.length - 2)}… ${FAKE_CHANNEL.url}`)
     expect(text).toHaveLength(50)
+  })
+})
+
+describe('compose — 長い文面でもリンクを残す', () => {
+  const longName = { ...event, sourceChannelName: 'あ'.repeat(150) }
+
+  it('名前を 2 回使う文面でも、名前を短くしてリンクを残す', () => {
+    const template = '{name}さん、ありがとうございます! {name}さんのチャンネルはこちら {url}'
+    const text = compose(template, longName)
+    const build = (n: number): string =>
+      template.replaceAll('{name}', `${'あ'.repeat(n)}…`).replace('{url}', FAKE_CHANNEL.url)
+    const kept = text.indexOf('…')
+    expect(text).toBe(build(kept))
+    expect(text.length).toBeLessThanOrEqual(MAX_MESSAGE_LENGTH)
+    // 残せるだけ残している: 1 文字増やすと上限を超える
+    expect(build(kept + 1).length).toBeGreaterThan(MAX_MESSAGE_LENGTH)
+  })
+
+  it('名前を 3 回使っても、自由文があっても、リンクが残る', () => {
+    const text = compose('{name} {name} {msg} {name} {url}', longName, { message: 'ヱ'.repeat(200) })
+    expect(text.length).toBeLessThanOrEqual(MAX_MESSAGE_LENGTH)
+    expect(text.endsWith(` ${FAKE_CHANNEL.url}`)).toBe(true)
+  })
+
+  it('文面そのものが長くて名前を短くしても収まらないときは、文の後ろを削ってリンクを残す', () => {
+    const text = compose(`{name}さん${'本'.repeat(300)}{url}`, event)
+    expect(text).toHaveLength(MAX_MESSAGE_LENGTH)
+    expect(text.startsWith(`${FAKE_CHANNEL.name}さん本`)).toBe(true)
+    expect(text.endsWith(`本… ${FAKE_CHANNEL.url}`)).toBe(true)
+  })
+
+  it('リンクが前にあって無事なら、これまでどおり末尾だけを切る', () => {
+    const text = compose(`{url} ${'本'.repeat(300)}`, event)
+    expect(text).toBe(`${FAKE_CHANNEL.url} ${'本'.repeat(300)}`.slice(0, MAX_MESSAGE_LENGTH))
+  })
+
+  it('2 つ目のリンクの途中で上限に当たるなら、2 つ目は丸ごと落とす', () => {
+    const text = compose(`{url} ${'本'.repeat(140)} {url}`, event)
+    expect(text).toBe(`${FAKE_CHANNEL.url} ${'本'.repeat(140)}`)
+  })
+
+  it('リンクだけで上限ちょうどなら、リンクだけを出す', () => {
+    const max = FAKE_CHANNEL.url.length
+    expect(compose('ありがとう {url}', event, { maxLength: max })).toBe(FAKE_CHANNEL.url)
+  })
+
+  it('リンク自体が上限より長いときは、途中で切れたリンクを出さない', () => {
+    const text = compose('ありがとうございます {url}', event, { maxLength: 20 })
+    expect(text).toBe('ありがとうございます')
+  })
+})
+
+describe('compose — 絵文字を途中で切らない', () => {
+  const clusters: [string, string][] = [
+    ['絵文字', '🎉'],
+    ['結合絵文字', '👨‍👩‍👧‍👦'],
+    ['肌の色', '👍🏽'],
+    ['国旗', '🇯🇵'],
+    ['濁点の結合文字', 'か\u3099'],
+  ]
+  for (const [label, cluster] of clusters) {
+    it(`${label}: 名前・自由文・固定の文のどこを削っても、1 文字の途中で切れない`, () => {
+      // 位置をずらして、上限が 1 文字の途中に来る場合を必ず含める
+      for (let pad = 0; pad < cluster.length; pad += 1) {
+        const run = 'x'.repeat(pad) + cluster.repeat(100)
+        const whole = new RegExp(`^x{${pad}}(?:${cluster})+$`)
+        const named = compose('{name}… {url}', { ...event, sourceChannelName: run })
+        expect(named.split('…')[0]).toMatch(whole)
+        const messaged = compose('{msg} {url}', event, { message: run })
+        expect(messaged.split('…')[0]).toMatch(whole)
+        const literal = compose(`${run} {url}`, event)
+        expect(literal.split('…')[0]).toMatch(whole)
+        const tail = compose(run, event)
+        expect(tail).toMatch(whole)
+        for (const text of [named, messaged, literal, tail]) {
+          expect(text.length).toBeLessThanOrEqual(MAX_MESSAGE_LENGTH)
+        }
+        for (const text of [named, messaged, literal]) expect(text).toContain(FAKE_CHANNEL.url)
+      }
+    })
+  }
+})
+
+describe('compose — 収まる文面は今までと 1 文字も変わらない', () => {
+  // 期待値は変更前の実装で出した文字列をそのまま書いてある(計算で作らない)
+  const url = 'https://www.youtube.com/@example-channel'
+  const cases: [name: string, template: string, message: string, expected: string][] = [
+    ['れい', DEFAULT_CONFIG.template, '', `れいさんからリダイレクトありがとうございます! ${url}`],
+    ['れい', DEFAULT_CONFIG.commentTemplate, '', `れいさん、来てくれてありがとうございます! ${url}`],
+    ['👨‍👩‍👧‍👦家族🇯🇵', DEFAULT_CONFIG.template, '', `👨‍👩‍👧‍👦家族🇯🇵さんからリダイレクトありがとうございます! ${url}`],
+    ['か\u3099く', '{name} {name} {msg} {url}', '👍🏽 いつも\nどうも', `か\u3099く か\u3099く 👍🏽 いつも どうも ${url}`],
+    ['れい', '{url}{name}{foo}  {msg} 終わり', '', `${url}れい{foo} 終わり`],
+  ]
+  for (const [name, template, message, expected] of cases) {
+    it(`${template} / ${name}`, () => {
+      expect(composeText(template, { name, url }, { message })).toBe(expected)
+    })
+  }
+
+  it('上限ちょうどは削らず、1 文字超えたときの名前の削り方も今までと同じ', () => {
+    const fixed = `さん ${url}`.length
+    const fit = 'あ'.repeat(MAX_MESSAGE_LENGTH - fixed)
+    expect(composeText('{name}さん {url}', { name: fit, url })).toBe(`${fit}さん ${url}`)
+    expect(composeText('{name}さん {url}', { name: `${fit}い`, url })).toBe(
+      `${fit.slice(0, -1)}…さん ${url}`,
+    )
   })
 })
 
