@@ -18,6 +18,7 @@ import { makePostRecordFor, rememberPost } from './post-log'
 import type { PostLog } from './post-log'
 import { createPostQueue } from './post-queue'
 import type { PostQueue, SkipReason } from './post-queue'
+import type { ReplyLedger } from './reply-ledger'
 
 /** 投稿の結果。`element` は特定できないことがある([poster.ts](./poster.ts)) */
 export type CommentPostOutcome = { posted: boolean; element: Element | null }
@@ -29,6 +30,8 @@ export type CommentRunnerDeps = {
   getPostLog: () => PostLog
   /** 投稿履歴を更新する(保存は呼び出し側) */
   setPostLog: (log: PostLog) => void
+  /** 返信済みの相手の記録。**履歴は 200 件で押し出されるので、抑止はこちらも見る** */
+  ledger: ReplyLedger
   getCommentTemplate: () => string
   streamId: string
   /** **固定はしない (AC6)。**投稿だけを行う関数を渡す */
@@ -89,7 +92,7 @@ export function createCommentRunner(deps: CommentRunnerDeps): CommentRunner {
       author,
       messageText,
       directory: deps.getDirectory(),
-      postLog: deps.getPostLog(),
+      postLog: [...deps.getPostLog(), ...deps.ledger.records()],
       commentTemplate: deps.getCommentTemplate(),
       streamId: deps.streamId,
       now: now(),
@@ -97,7 +100,21 @@ export function createCommentRunner(deps: CommentRunnerDeps): CommentRunner {
       enabled: deps.isEnabled(),
     })
 
+  /** 別のタブと同じ相手へ重ねて返信しないよう、確かめてから記録するまでを 1 つずつ走らせる */
   const runOne = async (item: { author: CommentAuthor; messageText: string }): Promise<boolean> => {
+    const first = decide(item.author, item.messageText)
+    if (first.action !== 'post') {
+      log(`コメント返しを見送った (${first.reason})`)
+      return false
+    }
+    const { url } = first.entry
+    return deps.ledger.exclusive(url, async () => {
+      await deps.ledger.refresh(deps.streamId, url)
+      return postOne(item)
+    })
+  }
+
+  const postOne = async (item: { author: CommentAuthor; messageText: string }): Promise<boolean> => {
     // **キューに積んだ後に状況が変わりうる**(他の返礼が入る・設定が変わる)ので、
     // 投稿の直前にもう一度判断する。**スイッチもここで見る** (AC1)
     const decision = decide(item.author, item.messageText)
@@ -122,12 +139,13 @@ export function createCommentRunner(deps: CommentRunnerDeps): CommentRunner {
     // 要素は投稿できて初めて分かる (AC10 の 1 枚目)
     rememberOwnPost(text, outcome.element)
 
-    deps.setPostLog(
-      rememberPost(
-        deps.getPostLog(),
-        makePostRecordFor(entry.url, text, { streamId: deps.streamId, postedAt: now(), kind: 'comment' }),
-      ),
-    )
+    const record = makePostRecordFor(entry.url, text, {
+      streamId: deps.streamId,
+      postedAt: now(),
+      kind: 'comment',
+    })
+    deps.setPostLog(rememberPost(deps.getPostLog(), record))
+    await deps.ledger.remember(record)
     return true
   }
 

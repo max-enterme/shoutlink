@@ -26,8 +26,9 @@ import {
   setReplyToComment,
 } from '../directory'
 import type { Directory, DirectoryEntry } from '../directory'
-import { clearPostLog, loadPostLog } from '../post-log'
+import { loadPostLog } from '../post-log'
 import type { PostLog } from '../post-log'
+import { clearReplyHistory } from '../reply-ledger'
 import { TEST_SEND_TYPE } from '../test-send'
 import type { TestSendKind, TestSendRequest, TestSendResponse } from '../test-send'
 import type { Config, PinMode, RedirectEvent } from '../types'
@@ -898,7 +899,7 @@ function renderDirDetail(entry: DirectoryEntry | null, anyTestSendBusy = false):
       remaining.classList.toggle('over', left < 0)
       remaining.title =
         left < 0
-          ? '投稿時に 自由文 → 表示名 → 末尾 の順で削られます(保存はできます)'
+          ? '投稿時に 自由文 → 表示名 → 文の後ろ の順で削られます(保存はできます)'
           : '投稿文全体 (200 字) に対する残り'
     }
     updateRemaining()
@@ -1344,7 +1345,7 @@ function renderPostLog(log: PostLog): void {
 
 clearPostLogButton.addEventListener('click', () => {
   void (async () => {
-    await clearPostLog()
+    await clearReplyHistory()
     renderPostLog([])
     postLogStatus.textContent = '消した'
     setTimeout(() => (postLogStatus.textContent = ''), 2000)
