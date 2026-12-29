@@ -33,6 +33,10 @@ export type TestSendFailReason =
   | 'no-entry'
   /** チャットの入力欄が見つからない(`poster.ts` の `PostOutcome` から) */
   | 'no-input'
+  | 'empty'
+  | 'draft'
+  | 'disabled'
+  | 'unconfirmed'
   /** `kind: 'comment'` で `entry.channelId` が空。**返礼文側では起きない** */
   | 'unresolved-channel-id'
   /** 他の投稿が走っている (AC13) */
@@ -93,7 +97,7 @@ export type TestSendDeps = {
   getTemplate: (kind: TestSendKind) => string
   streamId: string
   /** 投稿だけを行う。**固定はしない** (AC12) */
-  post: (text: string) => Promise<CommentPostOutcome>
+  post: (text: string) => Promise<CommentPostOutcome & { reason?: TestSendFailReason }>
   /** 004 / AC10 の 1・2 枚目。`commentRunner.rememberOwnPost` をそのまま渡す */
   rememberOwnPost: (text: string, element: Element | null) => void
   /** 他の投稿が走っているか (AC13)。`inFlight.isBusy` を渡す */
@@ -125,6 +129,7 @@ export function createTestSendHandler(
     if (built.status !== 'ok') return { status: 'failed', reason: built.reason }
 
     const { text } = built
+    if (!text.trim()) return { status: 'failed', reason: 'empty' }
     log(`テスト送信する (${request.kind}):`, text)
 
     // ⚠️ 投稿の「前」に本文を覚える (AC11)。comment-runner.ts / main.ts と同じ理由・同じ順序 —
@@ -136,7 +141,7 @@ export function createTestSendHandler(
     const outcome = await deps.post(text)
     if (!outcome.posted) {
       log('テスト送信の投稿に失敗した')
-      return { status: 'failed', reason: 'no-input' }
+      return { status: 'failed', reason: outcome.reason ?? 'no-input' }
     }
 
     // 要素は投稿できて初めて分かる (AC10 の 1 枚目)

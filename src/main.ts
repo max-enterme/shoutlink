@@ -92,6 +92,7 @@ async function main(): Promise<void> {
    * **配線の中身は [comment-runner.ts](./comment-runner.ts)** — `main.ts` に置くと
    * `chrome` と実 DOM 無しではテストできず、**R2 の歯止めが配線されているかを誰も確かめられない。**
    */
+  const COMMENT_IN_FLIGHT_KEY = 'shoutlink:comment'
   const commentRunner = createCommentRunner({
     isEnabled: () => config.commentReplyEnabled,
     getDirectory: () => directory,
@@ -105,12 +106,18 @@ async function main(): Promise<void> {
     streamId,
     // **固定はしない (AC6)。**投稿だけを渡す
     post: async (text) => {
-      const posted = await postMessage(text)
-      if (posted.status !== 'posted') {
-        log.warn('コメント返しの投稿に失敗した:', posted.reason)
-        return { posted: false, element: null }
+      // 順番待ちの間はテスト送信を許し、入力欄を使っている間だけ止める (006 AC13)。
+      if (!inFlight.begin(COMMENT_IN_FLIGHT_KEY)) return { posted: false, element: null }
+      try {
+        const posted = await postMessage(text)
+        if (posted.status !== 'posted') {
+          log.warn('コメント返しの投稿に失敗した:', posted.reason)
+          return { posted: false, element: null }
+        }
+        return { posted: true, element: posted.element }
+      } finally {
+        inFlight.end(COMMENT_IN_FLIGHT_KEY)
       }
-      return { posted: true, element: posted.element }
     },
     onLog: (message, detail) => {
       if (detail === undefined) log.info(message)
@@ -369,10 +376,15 @@ async function main(): Promise<void> {
         return { posted: false, element: null }
       }
       try {
-        const posted = await postMessage(text)
+        // 同じ文を何度も試せるため、前回の投稿を今回の成功と取り違えない。
+        const posted = await postMessage(text, { onlyNewMessages: true })
         if (posted.status !== 'posted') {
           log.warn('テスト送信の投稿に失敗した:', posted.reason)
-          return { posted: false, element: null }
+          return { posted: false, element: null, reason: posted.reason }
+        }
+        // 送信操作だけでは配信に届いたと断定しない。結果不明でも自動再送しない。
+        if (!posted.element) {
+          return { posted: false, element: null, reason: 'unconfirmed' }
         }
         return { posted: true, element: posted.element }
       } finally {
@@ -404,7 +416,7 @@ async function main(): Promise<void> {
         // `sendResponse` が呼ばれずチャネルが開いたままになり、options 側のボタンが
         // 押せないまま固まる(設定画面を開き直すまで戻らない)
         log.error('テスト送信のハンドラで例外が起きた:', err)
-        sendResponse({ status: 'failed', reason: 'no-input' })
+        sendResponse({ status: 'failed', reason: 'unconfirmed' })
       })
     return true
   })

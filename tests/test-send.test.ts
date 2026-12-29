@@ -361,3 +361,13 @@ describe('testSendResultMessage (AC9: 6 通りが互いに違う文言)', () => 
     expect(message).not.toContain('配信 )')
   })
 })
+
+it('自由文だけの設定で自由文が空ならテスト送信を見送り、理由を返す', async () => {
+  const { handler, postCalls } = harness({
+    getTemplate: () => '{msg}',
+    getDirectory: () => [entry({ commentMessage: '' })],
+  })
+  const result = await handler({ type: TEST_SEND_TYPE, kind: 'comment', url: FAKE_CHANNEL.url })
+  expect(result).toEqual({ status: 'failed', reason: 'empty' })
+  expect(postCalls).toEqual([])
+})
