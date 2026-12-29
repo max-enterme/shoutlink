@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CONFIG } from '../src/config'
 import { initialForAvatar } from '../src/directory'
 import type { Directory, DirectoryEntry } from '../src/directory'
@@ -487,6 +487,61 @@ describe('辞書の左右分割 (AC6〜AC13)', () => {
 })
 
 describe('タブ (AC1〜AC5)', () => {
+  it('空白だけの文面は保存前から既定のプレビューと残り字数を使う', async () => {
+    await withDirectory([entry({ url: FAKE_CHANNEL.url })])
+    rowByHandle(FAKE_CHANNEL.handle).click()
+    const previews = () => [panel('preview').textContent, panel('commentPreview').textContent]
+    const remaining = () => [...dirDetail().querySelectorAll('.remaining')].map((el) => el.textContent)
+    const defaults = { previews: previews(), remaining: remaining() }
+    for (const id of ['template', 'commentTemplate']) {
+      const field = document.querySelector<HTMLTextAreaElement>(`#${id}`)!
+      field.value = '　 \n'
+      field.dispatchEvent(new Event('input'))
+    }
+    expect({ previews: previews(), remaining: remaining() }).toEqual(defaults)
+  })
+
+  it('設定を開いた後の投稿と他の画面での履歴削除も反映する', () => {
+    const key = 'ytRedirectPin.postLog'
+    const rows = panel('postLogRows')
+    stub.emitChange(key, [{ url: FAKE_CHANNEL.url, text: '新しい投稿', postedAt: 123 }])
+    tabButton('history').click()
+    expect(rows.textContent).toContain('新しい投稿')
+    stub.emitChange(key, [])
+    expect(rows.textContent).toContain('まだ投稿していません')
+    handle.dispose()
+    stub.emitChange(key, [{ url: FAKE_CHANNEL.url, text: '終了後', postedAt: 456 }])
+    expect(rows.textContent).not.toContain('終了後')
+  })
+
+  it.each(['template', 'commentTemplate'])('%s の通常入力では辞書を作り直さず、{msg} の変更は反映する', async (id) => {
+    const comment = id === 'commentTemplate'
+    await withDirectory(Array.from({ length: 100 }, (_, i) => entry({
+      url: `https://www.youtube.com/@sample-${i}`,
+      message: comment ? '' : 'ありがとう',
+      commentMessage: comment ? 'ありがとう' : '',
+      replyToComment: true,
+      channelId: 'UC' + String(i).padStart(22, '0'),
+    })))
+    dirRows()[0].click()
+    const input = document.querySelector<HTMLTextAreaElement>(`#${id}`)!
+    const remaining = () => dirDetail().querySelectorAll('.remaining')[comment ? 1 : 0].textContent
+    const before = remaining()
+    const append = vi.spyOn(dirList(), 'appendChild')
+    for (let i = 0; i < 10; i++) {
+      input.value += 'あ'
+      input.dispatchEvent(new Event('input'))
+    }
+    expect(append.mock.calls.length).toBe(0)
+    expect(remaining()).not.toBe(before)
+    expect(dirRows()[0].classList.contains('ineffective')).toBe(true)
+
+    input.value += '{msg}'
+    input.dispatchEvent(new Event('input'))
+    expect(dirRows()[0].classList.contains('ineffective')).toBe(false)
+    expect(dirDetail().querySelector('.dir-detail-reason')).toBeNull()
+  })
+
   it('初期表示では基本設定タブだけが見える (AC1)', () => {
     expect(panel('panel-basic').hidden).toBe(false)
     expect(panel('panel-directory').hidden).toBe(true)
@@ -551,6 +606,103 @@ describe('タブ (AC1〜AC5)', () => {
     }
   })
 
+  it('設定が未保存なら既定値のままでも全項目を保存する', async () => {
+    delete stub.sync['ytRedirectPin.config']
+    document.querySelector<HTMLButtonElement>('#save')!.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(stub.sync['ytRedirectPin.config']).toEqual(DEFAULT_CONFIG)
+  })
+
+  it('設定を変更して保存し、続けて同じ内容で保存しても同期への書き込みは 1 回', async () => {
+    const set = vi.spyOn(chrome.storage.sync, 'set')
+    const save = document.querySelector<HTMLButtonElement>('#save')!
+    document.querySelector<HTMLInputElement>('#enabled')!.click()
+    save.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    save.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(stub.sync['ytRedirectPin.config']).toEqual({ ...DEFAULT_CONFIG, enabled: true })
+    expect(set).toHaveBeenCalledTimes(1)
+    expect(panel('status').textContent).toBe('保存した')
+  })
+
+  it('保存の完了待ちに切り替えたスイッチと書きかけの文面を戻さない', async () => {
+    let resume!: () => void
+    const pause = new Promise<void>((resolve) => { resume = resolve })
+    const set = chrome.storage.sync.set
+    chrome.storage.sync.set = async (items: Record<string, unknown>) => {
+      await pause
+      await set(items)
+    }
+    const enabled = panel('commentReplyEnabled') as HTMLInputElement
+    const field = panel('commentTemplate') as HTMLTextAreaElement
+    field.value = '先に保存する文面'
+    panel('save').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    enabled.click()
+    field.value = '次の文面'
+    field.dispatchEvent(new Event('input'))
+    resume()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(enabled.checked).toBe(true)
+    expect(field.value).toBe('次の文面')
+    expect(panel('status').textContent).not.toBe('保存した')
+  })
+
+  it('初回の設定読み込みが失敗したら、空欄の保存で元の設定を消さない', async () => {
+    handle.dispose()
+    document.body.innerHTML = new DOMParser().parseFromString(OPTIONS_HTML, 'text/html').body.innerHTML
+    const key = 'ytRedirectPin.config'
+    const original = { ...DEFAULT_CONFIG, commentTemplate: '保存済み {name}' }
+    stub = stubChrome({ sync: { [key]: original }, local: { 'ytRedirectPin.directory': [] } })
+    const get = chrome.storage.sync.get
+    chrome.storage.sync.get = async () => { throw new Error('読み込み失敗') }
+    handle = initOptions()
+    await handle.ready
+    chrome.storage.sync.get = get
+    panel('save').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(stub.sync[key]).toEqual(original)
+    expect(panel('status').textContent).toContain('読み込めません')
+  })
+
+  it('設定の保存失敗時は前回の成功表示を残さず、再試行できる', async () => {
+    const save = panel('save')
+    const enabled = panel('commentReplyEnabled') as HTMLInputElement
+    enabled.click()
+    save.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(panel('status').textContent).toBe('保存した')
+
+    const set = chrome.storage.sync.set
+    chrome.storage.sync.set = async () => { throw new Error('QUOTA_BYTES') }
+    enabled.click()
+    save.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(panel('status').textContent).toContain('保存できません')
+    expect(enabled.checked).toBe(false)
+    expect(stub.sync['ytRedirectPin.config']).toMatchObject({ commentReplyEnabled: true })
+
+    chrome.storage.sync.set = set
+    save.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(stub.sync['ytRedirectPin.config']).toMatchObject({ commentReplyEnabled: false })
+  })
+
+  it('同期の容量を超えると書き込まず、入力を残して理由を出す', async () => {
+    Object.assign(chrome.storage.sync, { QUOTA_BYTES_PER_ITEM: 8192 })
+    const set = vi.spyOn(chrome.storage.sync, 'set')
+    const field = panel('template') as HTMLTextAreaElement
+    field.value = 'あ'.repeat(2700)
+    panel('save').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(set).not.toHaveBeenCalled()
+    expect(panel('status').textContent).toContain('容量')
+    expect(field.value).toBe('あ'.repeat(2700))
+  })
+
   it('別タブで変えた診断ログも保存される (AC5)', async () => {
     tabButton('dev').click()
     const debug = document.querySelector('#debug') as HTMLInputElement
@@ -562,6 +714,65 @@ describe('タブ (AC1〜AC5)', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
 
     expect((stub.sync['ytRedirectPin.config'] as { debug: boolean }).debug).toBe(true)
+  })
+})
+
+describe('投稿履歴の失敗', () => {
+  it('履歴の削除に失敗したら前回の「消した」を残さず、再度消せる', async () => {
+    const clear = panel('clearPostLog')
+    const status = panel('postLogStatus')
+    clear.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(status.textContent).toBe('消した')
+    const key = 'ytRedirectPin.postLog'
+    const local = chrome.storage.local
+    await local.set({ [key]: [{ url: FAKE_CHANNEL.url, postedAt: Date.now() }] })
+    const set = local.set
+    local.set = async () => { throw new Error('削除失敗') }
+    clear.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(stub.local[key]).toHaveLength(1)
+    expect(status.textContent).toContain('消せません')
+    local.set = set
+    clear.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(stub.local[key]).toEqual([])
+    expect(status.textContent).toBe('消した')
+  })
+
+  it('返信済みの記録を消せなければ一覧を残し、再試行で両方を消す', async () => {
+    const key = 'ytRedirectPin.postLog'
+    const replied = 'ytRedirectPin.replied stream comment example'
+    await chrome.storage.local.set({
+      [key]: [{ url: FAKE_CHANNEL.url, text: '保存済みの投稿', postedAt: Date.now() }],
+      [replied]: Date.now(),
+    })
+    vi.spyOn(chrome.storage.local, 'remove').mockRejectedValueOnce(new Error('削除失敗'))
+    panel('clearPostLog').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(panel('postLogStatus').textContent).toContain('消せません')
+    expect(panel('postLogRows').textContent).toContain('保存済みの投稿')
+    expect(stub.local[replied]).toBeDefined()
+    panel('clearPostLog').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(stub.local[replied]).toBeUndefined()
+    expect(stub.local[key]).toEqual([])
+    expect(panel('postLogStatus').textContent).toBe('消した')
+  })
+
+  it('投稿履歴だけが読めなければ、失敗を知らせて他の設定は読み込む', async () => {
+    handle.dispose()
+    document.body.innerHTML = new DOMParser().parseFromString(OPTIONS_HTML, 'text/html').body.innerHTML
+    const local = chrome.storage.local
+    const get = local.get.bind(local)
+    local.get = (async (keys: string) => {
+      if (keys === 'ytRedirectPin.postLog') throw new Error('履歴の読み込み失敗')
+      return get(keys)
+    }) as typeof local.get
+    handle = initOptions()
+    await handle.ready
+    expect(panel('postLogStatus').textContent).toContain('読み込めません')
+    expect((panel('template') as HTMLTextAreaElement).value).toBe(DEFAULT_CONFIG.template)
   })
 })
 

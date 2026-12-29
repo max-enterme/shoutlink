@@ -3,7 +3,7 @@
  */
 import { resolveChannelPage } from '../channel-id'
 import { compose, composeText } from '../composer'
-import { DEFAULT_CONFIG, loadConfig, saveConfig } from '../config'
+import { ConfigTooLargeError, DEFAULT_CONFIG, loadConfig, saveConfig } from '../config'
 import { normalizeChannelUrl } from '../detector'
 import { log } from '../log'
 import {
@@ -26,7 +26,7 @@ import {
   setReplyToComment,
 } from '../directory'
 import type { Directory, DirectoryEntry } from '../directory'
-import { loadPostLog } from '../post-log'
+import { loadPostLog, onPostLogChanged } from '../post-log'
 import type { PostLog } from '../post-log'
 import { clearReplyHistory } from '../reply-ledger'
 import { TEST_SEND_TYPE } from '../test-send'
@@ -37,6 +37,7 @@ import {
   entryRemainingLength,
   focusKey,
   formatRemaining,
+  hasMsgPlaceholder,
   ineffectiveReasons,
   isRowField,
   restoreSelection,
@@ -290,11 +291,11 @@ function captureRowDrafts(): void {
 
 /** 保存前のテンプレート欄の値。空ならプレビューと同じく既定テンプレートで見積もる */
 function currentCommentTemplate(): string {
-  return commentTemplate.value || DEFAULT_CONFIG.commentTemplate
+  return commentTemplate.value.trim() ? commentTemplate.value : DEFAULT_CONFIG.commentTemplate
 }
 
 function currentTemplate(): string {
-  return template.value || DEFAULT_CONFIG.template
+  return template.value.trim() ? template.value : DEFAULT_CONFIG.template
 }
 
 /** 常時表示の 1 本を要素へ書く。**空なら消す**(前の内容を残さない) */
@@ -330,7 +331,19 @@ function renderAlwaysOnNotices(): void {
   renderChannelIdRetryAll()
 }
 
+let usesMessage = hasMsgPlaceholder(currentTemplate())
+let usesCommentMessage = hasMsgPlaceholder(currentCommentTemplate())
+
 function refreshTemplateDependent(): void {
+  // 辞書の警告が変わるのは {msg} の有無が変わったときだけ。残り字数は毎回更新する。
+  const next = hasMsgPlaceholder(currentTemplate())
+  const nextComment = hasMsgPlaceholder(currentCommentTemplate())
+  if (usesMessage !== next || usesCommentMessage !== nextComment) {
+    usesMessage = next
+    usesCommentMessage = nextComment
+    renderDirectory()
+    return
+  }
   renderAlwaysOnNotices()
   for (const update of templateDependents) update()
 }
@@ -1343,13 +1356,34 @@ function renderPostLog(log: PostLog): void {
   }
 }
 
+let latestHistory: PostLog | undefined
+const stopPostLogChanged = onPostLogChanged((next) => {
+  latestHistory = next
+  if (next.length) postLogStatus.textContent = ''
+  renderPostLog(next)
+})
+
+let clearAttempt = 0
+clearPostLogButton.disabled = true
 clearPostLogButton.addEventListener('click', () => {
-  void (async () => {
-    await clearReplyHistory()
+  const attempt = ++clearAttempt
+  const before = latestHistory
+  clearPostLogButton.disabled = true
+  postLogStatus.textContent = ''
+  void clearReplyHistory().then(() => {
+    // 新しい投稿が届いたときは、表示中の行を消したことにしない。
+    if (latestHistory !== before && latestHistory?.length) return
     renderPostLog([])
     postLogStatus.textContent = '消した'
-    setTimeout(() => (postLogStatus.textContent = ''), 2000)
-  })()
+    setTimeout(() => {
+      if (attempt === clearAttempt) postLogStatus.textContent = ''
+    }, 2000)
+  }, (err) => {
+    log.error('投稿履歴の削除に失敗した:', err)
+    postLogStatus.textContent = '投稿履歴を消せませんでした'
+  }).finally(() => {
+    clearPostLogButton.disabled = false
+  })
 })
 
 const preview = el<HTMLElement>('preview')
@@ -1382,23 +1416,34 @@ function apply(config: Config): void {
 }
 
 // **保存を待たずに**警告と残り文字数を追従させる (AC7 / AC8)
-template.addEventListener('input', () => {
-  renderPreview()
-  refreshTemplateDependent()
-  renderDirectory()
-})
-
-commentTemplate.addEventListener('input', () => {
-  renderPreview()
-  refreshTemplateDependent()
-  // 「効かない行」の印は**組ごと**に判定するので、こちらの変更でも描き直す (AC13 / AC16)
-  renderDirectory()
-})
+for (const input of [template, commentTemplate]) {
+  input.addEventListener('input', () => {
+    renderPreview()
+    refreshTemplateDependent()
+  })
+}
 
 // スイッチと辞書の食い違いは**常時表示**。保存を待たずに追従させる (AC13)
 commentReplyEnabled.addEventListener('change', renderAlwaysOnNotices)
 
+// 保存の完了時に、クリック後の入力まで古い設定で上書きしない。
+let editRevision = 0
+for (const field of [enabled, template, pinMode, showManualTrigger, debug, commentReplyEnabled, commentTemplate]) {
+  field.addEventListener('input', () => {
+    editRevision++
+    if (configLoaded) status.textContent = ''
+  })
+}
+
+save.disabled = true
+let configLoaded = false
+let saveAttempt = 0
 save.addEventListener('click', () => {
+  if (!configLoaded || save.disabled) return
+  save.disabled = true
+  const attempt = ++saveAttempt
+  const revision = editRevision
+  status.textContent = ''
   void (async () => {
     const saved = await saveConfig({
       enabled: enabled.checked,
@@ -1409,10 +1454,20 @@ save.addEventListener('click', () => {
       commentReplyEnabled: commentReplyEnabled.checked,
       commentTemplate: commentTemplate.value,
     })
+    if (revision !== editRevision) return
     apply(saved)
     status.textContent = '保存した'
-    setTimeout(() => (status.textContent = ''), 2000)
-  })()
+    setTimeout(() => {
+      if (attempt === saveAttempt) status.textContent = ''
+    }, 2000)
+  })().catch((err) => {
+    log.error('設定の保存に失敗した:', err)
+    status.textContent = err instanceof ConfigTooLargeError
+      ? '同期できる容量を超えています。投稿文を短くしてから保存してください'
+      : '設定を保存できませんでした。変更は反映されていません'
+  }).finally(() => {
+    save.disabled = false
+  })
 })
 
 const ready = Promise.all([
@@ -1420,9 +1475,28 @@ const ready = Promise.all([
     directory = loaded
     renderDirectory()
   }),
-  loadPostLog().then(renderPostLog),
-  loadConfig().then(apply),
+  loadPostLog().then((records) => {
+    if (!latestHistory) renderPostLog(records)
+    clearPostLogButton.disabled = false
+  }, (err) => {
+    log.error('投稿履歴の読み込みに失敗した:', err)
+    if (!latestHistory) postLogStatus.textContent = '投稿履歴を読み込めませんでした。設定画面を開き直してください'
+  }),
+  loadConfig().then((loaded) => {
+    apply(loaded)
+    configLoaded = true
+    save.disabled = false
+  }, (err) => {
+    log.error('設定の読み込みに失敗した:', err)
+    status.textContent = '設定を読み込めませんでした。設定画面を開き直してください'
+  }),
 ]).then(() => undefined)
 
-return { ready, dispose: stopDirectoryChanged }
+return {
+  ready,
+  dispose() {
+    stopDirectoryChanged()
+    stopPostLogChanged()
+  },
+}
 }
