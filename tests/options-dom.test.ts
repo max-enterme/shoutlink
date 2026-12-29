@@ -486,6 +486,24 @@ describe('辞書の左右分割 (AC6〜AC13)', () => {
   })
 })
 
+it('移行に失敗した状態で辞書を追加しても旧辞書の引き継ぎを妨げない', async () => {
+  handle.dispose()
+  document.body.innerHTML = new DOMParser().parseFromString(OPTIONS_HTML, 'text/html').body.innerHTML
+  const key = 'ytRedirectPin.directory'
+  stub = stubChrome({ sync: { [key]: [entry({ url: FAKE_CHANNEL.url })] } })
+  const set = chrome.storage.local.set.bind(chrome.storage.local)
+  chrome.storage.local.set = async () => {
+    chrome.storage.local.set = set
+    throw new Error('移行中だけ書き込み失敗')
+  }
+  handle = initOptions()
+  await handle.ready
+  ;(panel('newHandle') as HTMLInputElement).value = FAKE_OTHER_CHANNEL.handle
+  panel('addEntry').click()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(stub.local[key]).toBeUndefined()
+})
+
 describe('タブ (AC1〜AC5)', () => {
   it('初期表示では基本設定タブだけが見える (AC1)', () => {
     expect(panel('panel-basic').hidden).toBe(false)

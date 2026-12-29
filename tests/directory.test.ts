@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MAX_ENTRY_MESSAGE_LENGTH } from '../src/composer'
 import {
   findEntryByChannelId,
@@ -306,6 +306,34 @@ afterEach(() => {
 })
 
 describe('辞書の保存先の移行 (AC5)', () => {
+  it('移行済みの辞書はアイコンを含む全件を起動ごとに 1 回だけ読む', async () => {
+    const directory = Array.from({ length: 100 }, (_, i) =>
+      entry({ url: `https://www.youtube.com/@sample-${i}`, iconDataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(6960) }),
+    )
+    const local = { [DIRECTORY_KEY]: directory, [MIGRATED_KEY]: 1 }
+    stubChrome(local, {})
+    const get = vi.spyOn(chrome.storage.local, 'get')
+
+    expect(await loadDirectory()).toEqual(directory)
+    expect(get).toHaveBeenCalledTimes(1)
+
+    local[DIRECTORY_KEY] = []
+    expect(await loadDirectory()).toEqual([])
+    expect(get).toHaveBeenCalledTimes(2)
+  })
+
+  it('旧辞書を待つ間に別画面で移行して編集した辞書は上書きしない', async () => {
+    const local: Store = {}
+    stubChrome(local, { [DIRECTORY_KEY]: [LEGACY_ENTRY] })
+    const get = chrome.storage.sync.get.bind(chrome.storage.sync)
+    vi.spyOn(chrome.storage.sync, 'get').mockImplementationOnce(async (keys) => {
+      local[DIRECTORY_KEY] = [] // 別画面で移行してから全件削除
+      return get(keys)
+    })
+    expect(await loadDirectory()).toEqual([])
+    expect(local[DIRECTORY_KEY]).toEqual([])
+  })
+
   it('local にキーが無ければ sync から引き継ぎ、移行済みフラグを立てる', async () => {
     const local: Store = {}
     const sync: Store = { [DIRECTORY_KEY]: [LEGACY_ENTRY] }
