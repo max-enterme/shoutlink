@@ -114,10 +114,24 @@ export async function loadConfig(): Promise<Config> {
   return normalizeConfig(stored?.[STORAGE_KEY])
 }
 
+export class ConfigTooLargeError extends Error {}
+
 export async function saveConfig(patch: Partial<Config>): Promise<Config> {
   const area = storage()
-  const next = normalizeConfig({ ...(await loadConfig()), ...patch })
-  if (area) await area.set({ [STORAGE_KEY]: next })
+  const stored = (await area?.get(STORAGE_KEY))?.[STORAGE_KEY]
+  const next = normalizeConfig({ ...normalizeConfig(stored), ...patch })
+  // 初回や古い形式は書き直す。保存済みの全項目が同じときだけ同期の書き込みを省く。
+  const unchanged =
+    stored && Object.keys(stored).length === Object.keys(next).length &&
+    Object.entries(next).every(([key, value]) => stored[key] === value)
+  if (area && !unchanged) {
+    // 同期の 1 項目の上限にはキーと JSON 化した値の両方が含まれる。
+    if (area === chrome.storage.sync) {
+      const bytes = new TextEncoder().encode(STORAGE_KEY + JSON.stringify(next)).length
+      if (bytes > chrome.storage.sync.QUOTA_BYTES_PER_ITEM) throw new ConfigTooLargeError()
+    }
+    await area.set({ [STORAGE_KEY]: next })
+  }
   return next
 }
 
