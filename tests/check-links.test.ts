@@ -150,6 +150,19 @@ describe('check-links.mjs — ④ 孤立検出', () => {
 })
 
 describe('check-links.mjs — docs/index.html (B3)', () => {
+  it('単一引用符や等号前後の空白を使った属性でもリンク切れを検出する', () => {
+    const root = createFixtureRoot({
+      'README.md': '# Test\n',
+      'docs/index.html': `<meta property="og:image" content='https://max-enterme.github.io/shoutlink/og.png'>
+        <a href='missing.html'>x</a><img src = "missing.png">`,
+    })
+    const { status, stderr } = runCheckLinks(root)
+    expect(status).not.toBe(0)
+    for (const file of ['missing.html', 'missing.png', 'og.png']) {
+      expect(stderr).toContain(path.join('docs', file))
+    }
+  })
+
   it('相対 href の実在しない参照で非 0 になり [実在確認] が出る', () => {
     const root = createFixtureRoot({
       'README.md': '# Test\n',

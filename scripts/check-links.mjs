@@ -355,17 +355,17 @@ function checkIndexHtml() {
   const baseDir = path.dirname(indexHtmlPath)
   const ctx = { sourceFile: indexHtmlPath, baseDir, trackGraph: false } // index.html は被参照元に含めない (AC3)
 
-  const attrRe = /\b(?:href|src)="([^"]*)"/g
+  const attrRe = /\s(?:href|src)\s*=\s*(["'])(.*?)\1/gi
   let m
   while ((m = attrRe.exec(content))) {
-    checkLink(m[1], ctx)
+    checkLink(m[2], ctx)
   }
 
   // <meta content="…"> は og:url / og:image の絶対 URL 用。他の meta (description 等) は
   // 自由文であってリンクではないので、リンクらしい http(s) 絶対 URL のときだけ検査にかける
-  const metaRe = /<meta\b[^>]*\bcontent="([^"]*)"[^>]*>/g
+  const metaRe = /<meta\b[^>]*\scontent\s*=\s*(["'])(.*?)\1[^>]*>/gi
   while ((m = metaRe.exec(content))) {
-    if (/^https?:\/\//i.test(m[1])) checkLink(m[1], ctx)
+    if (/^https?:\/\//i.test(m[2])) checkLink(m[2], ctx)
   }
 }
 
