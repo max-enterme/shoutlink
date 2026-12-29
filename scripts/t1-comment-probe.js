@@ -531,7 +531,7 @@
     state.watched = []
     const startedAt = Date.now()
 
-    state.observer = new MutationObserver((records) => {
+    const observer = new MutationObserver((records) => {
       for (const record of records) {
         for (const node of Array.from(record.addedNodes)) {
           if (node.nodeType !== 1) continue
@@ -553,14 +553,16 @@
         }
       }
     })
-    state.observer.observe(list, { childList: true })
+    state.observer = observer
+    observer.observe(list, { childList: true })
 
     console.log(
       `[YTRP] ${sec} 秒間、新しく現れるコメントを拾う。` +
         '**自分でも 1 回コメントする**(自分の投稿の判別 ③ に要る)。',
     )
     setTimeout(() => {
-      if (state.observer) state.observer.disconnect()
+      if (state.observer !== observer) return // 監視をやり直した後に前回のタイマーが来た
+      observer.disconnect()
       state.observer = null
       console.log(`[YTRP] 監視を終えた。${state.watched.length} 件:`)
       console.table(state.watched)
