@@ -346,19 +346,12 @@ async function resolveIconFromHtml(
  * **チャンネルページを 1 回だけ取って、要求されたものを両方返す。**
  * 片方が失敗しても、もう片方は成功のまま返す(AC19)。
  *
- * HTML を取りに行くかどうかは plan.md「新規インターフェース」の擬似コードのとおり:
- * `idFromUrl` は `want.channelId` のときだけ `channelIdFromUrl(url)` で決め、
- * `(want.channelId && idFromUrl === null) || want.icon` が true のときだけ 1 回 fetch する。
- * **`want.icon` が true なら、URL が `/channel/UC…` 形でも必ず fetch する**(アイコンは
- * URL からは分からない / AC20)。
- *
- * ⚠️ **表記名(`name`)は `want` に無い。**アイコンと**同じ HTML から追加コスト 0 で取れる**ので、
- *    「取りに行くかどうか」の判断対象にしない — **HTML を取ったなら常に返す。**
- *    HTML を取らなかった経路(URL から即決/取得しない判断)では空文字のまま (007)。
+ * ID が URL から分からないとき、画像や表記名が必要なときだけ HTML を取りに行く。
+ * 表記名だけ足りない場合は画像の取得を省く。HTML を取得したら表記名も常に返す。
  */
 export async function resolveChannelPage(
   url: string,
-  want: { channelId: boolean; icon: boolean },
+  want: { channelId: boolean; icon: boolean; name?: boolean },
   options: ResolveOptions & { maxBytes?: number } = {},
 ): Promise<{ channelId: ChannelIdResult | null; icon: ChannelIconResult | null; name: string }> {
   if (!parseYouTubeUrl(url)) {
@@ -371,7 +364,7 @@ export async function resolveChannelPage(
   }
 
   const idFromUrl = want.channelId ? channelIdFromUrl(url) : null
-  const needsFetch = (want.channelId && idFromUrl === null) || want.icon
+  const needsFetch = (want.channelId && idFromUrl === null) || want.icon || want.name
   if (!needsFetch) {
     return {
       channelId: idFromUrl ? { status: 'already', channelId: idFromUrl } : null,

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CONFIG } from '../src/config'
 import { initialForAvatar } from '../src/directory'
 import type { Directory, DirectoryEntry } from '../src/directory'
@@ -123,6 +123,59 @@ function rowByHandle(handleText: string): HTMLElement {
 }
 
 describe('辞書の左右分割 (AC6〜AC13)', () => {
+  it('コメント返しの保存失敗後、別の行を編集しても勝手に ON にならない', async () => {
+    await withDirectory([
+      entry({ url: FAKE_CHANNEL.url, channelId: FAKE_CHANNEL.channelId, iconDataUrl: 'data:image/jpeg;base64,AAA' }),
+      entry({ url: FAKE_OTHER_CHANNEL.url }),
+    ])
+    rowByHandle(FAKE_CHANNEL.handle).click()
+    const set = chrome.storage.local.set
+    chrome.storage.local.set = async () => { throw new Error('保存失敗') }
+    dirDetail().querySelector<HTMLInputElement>('input[type="checkbox"]')!.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    chrome.storage.local.set = set
+    rowByHandle(FAKE_OTHER_CHANNEL.handle).click()
+    const nickname = dirDetail().querySelector<HTMLInputElement>('.dir-detail-nickname input')!
+    nickname.value = '新しい呼び名'
+    nickname.dispatchEvent(new Event('change'))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const [first, second] = stub.local['ytRedirectPin.directory'] as Directory
+    expect(second.nickname).toBe('新しい呼び名')
+    expect(first.replyToComment).toBe(false)
+  })
+
+  it('辞書の追加を保存できなかったら入力を残して再試行できる', async () => {
+    const set = chrome.storage.local.set
+    chrome.storage.local.set = async () => { throw new Error('保存失敗') }
+    const input = panel('newHandle') as HTMLInputElement
+    input.value = FAKE_CHANNEL.handle
+    panel('addEntry').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(input.value).toBe(FAKE_CHANNEL.handle)
+    expect(panel('directoryStatus').textContent).toContain('保存できません')
+    chrome.storage.local.set = set
+    panel('addEntry').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(stub.local['ytRedirectPin.directory']).toHaveLength(1)
+    expect(input.value).toBe('')
+  })
+
+  it('容量不足の保存待ちに別の行を編集しても、最初の変更を含めない', async () => {
+    await withDirectory([entry({ url: FAKE_CHANNEL.url }), entry({ url: FAKE_OTHER_CHANNEL.url })])
+    const set = vi.spyOn(chrome.storage.local, 'set').mockRejectedValueOnce(new Error('QUOTA_BYTES'))
+    for (const handle of [FAKE_CHANNEL.handle, FAKE_OTHER_CHANNEL.handle]) {
+      rowByHandle(handle).click()
+      const field = dirDetail().querySelector<HTMLInputElement>('.dir-detail-nickname input')!
+      field.value = '新しい呼び名'
+      field.dispatchEvent(new Event('change'))
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(set).toHaveBeenCalledTimes(2)
+    expect(panel('directoryStatus').textContent).toContain('保存できません')
+    expect(stub.local['ytRedirectPin.directory']).toMatchObject([{ nickname: '' }, { nickname: '新しい呼び名' }])
+  })
+
   it('左に全行が出て caret が無い (AC6)', async () => {
     await withDirectory([entry({ url: FAKE_CHANNEL.url }), entry({ url: FAKE_OTHER_CHANNEL.url })])
 
@@ -656,6 +709,48 @@ describe('アイコン (AC14〜AC20)', () => {
 
     expect(pageCalls).toHaveLength(2)
     expect(pageCalls).not.toContain(FAKE_CHANNEL.url)
+    expect((stub.local['ytRedirectPin.directory'] as Directory).every((e) => !e.channelId)).toBe(true)
+  })
+
+  it('未取得の情報が何も増えなかった行は成功件数に含めない', async () => {
+    stubFetch(ogTitle('既存の表記名'))
+    await withDirectory([
+      entry({ url: FAKE_CHANNEL.url, channelName: '既存の表記名' }),
+      entry({ url: FAKE_OTHER_CHANNEL.url, iconDataUrl: 'data:image/jpeg;base64,AAA' }),
+    ])
+    panel('fetchAllIcons').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(panel('fetchAllIconsStatus').textContent).toBe('2 件中 1 件取得しました(1 件は失敗)')
+    expect(panel('fetchAllIcons').textContent).toContain('1 件')
+  })
+
+  it('まとめて取得で保存できなかった行は未取得のまま再試行できる', async () => {
+    stubFetch(ogTitle('表記名'))
+    const row = entry({ url: FAKE_CHANNEL.url, iconDataUrl: 'data:image/jpeg;base64,AAA' })
+    await withDirectory([row])
+    const set = chrome.storage.local.set
+    chrome.storage.local.set = async () => { throw new Error('保存容量不足') }
+    const button = panel('fetchAllIcons')
+    button.click()
+    await vi.waitFor(() => expect(panel('fetchAllIconsStatus').textContent).toContain('保存に失敗'))
+    expect(stub.local['ytRedirectPin.directory']).toEqual([row])
+    expect(button.hidden).toBe(false)
+    expect(rowByHandle(FAKE_CHANNEL.handle).textContent).not.toContain('表記名')
+
+    chrome.storage.local.set = set
+    button.click()
+    await vi.waitFor(() => expect(stub.local['ytRedirectPin.directory']).toMatchObject([{ channelName: '表記名' }]))
+  })
+
+  it('一行の保存に失敗しても次の行を保存し、失敗した行を再試行に残す', async () => {
+    stubFetch(ogImage(ICON_URL) + ogTitle('取得済み'))
+    await withDirectory([entry({ url: FAKE_CHANNEL.url }), entry({ url: FAKE_OTHER_CHANNEL.url })])
+    vi.spyOn(chrome.storage.local, 'set').mockRejectedValueOnce(new Error('保存容量不足'))
+    panel('fetchAllIcons').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(stub.local['ytRedirectPin.directory']).toMatchObject([{ channelName: '' }, { channelName: '取得済み' }])
+    expect(panel('fetchAllIconsStatus').textContent).toContain('保存に失敗')
+    expect(panel('fetchAllIcons').textContent).toContain('1 件')
   })
 
   it('まとめて取得は表記名だけ未取得の行も対象にする (AC15)', async () => {
@@ -677,6 +772,63 @@ describe('アイコン (AC14〜AC20)', () => {
       (e) => e.url === FAKE_CHANNEL.url,
     )
     expect(saved?.channelName).toBe('YouTube')
+  })
+
+  it('まとめて取得は 25 件を超えても未取得の行をすべて処理する', async () => {
+    const rows = Array.from({ length: 26 }, (_, i) => entry({ url: `https://www.youtube.com/@sample-${i}` }))
+    await withDirectory(rows)
+    const { pageCalls } = stubFetch('')
+    panel('fetchAllIcons').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(pageCalls).toEqual(rows.map((row) => row.url))
+  })
+
+  it('一括取得は各行をすぐ保存し、自分の保存通知と重ねて全件を描かない', async () => {
+    const rows = Array.from({ length: 10 }, (_, i) => entry({ url: `https://www.youtube.com/@sample-${i}` }))
+    await withDirectory(rows)
+    const set = vi.spyOn(chrome.storage.local, 'set')
+    const append = vi.spyOn(dirList(), 'appendChild')
+    stubFetch(ogImage(ICON_URL) + ogTitle('取得済み'))
+    document.querySelector<HTMLButtonElement>('#fetchAllIcons')!.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(set).toHaveBeenCalledTimes(rows.length)
+    expect(dirList().querySelectorAll('img')).toHaveLength(rows.length)
+    // 変更通知ごとに 1 回と、ボタンの状態を戻す最後の 1 回まで。
+    expect(append.mock.calls.length).toBeLessThanOrEqual(rows.length * (rows.length + 1))
+  })
+
+  it('一括取得で前回と同じ値しか取れなければ辞書を書き直さない', async () => {
+    // 表記名が取れなくても、保存済みの画像を再取得しない。
+    const { allCalls } = stubFetch(ogImage(ICON_URL), 3)
+    const rows = Array.from({ length: 10 }, (_, i) =>
+      entry({ url: `https://www.youtube.com/@sample-${i}`, iconDataUrl: 'data:image/jpeg;base64,AAAA' }),
+    )
+    await withDirectory(rows)
+    const set = vi.spyOn(chrome.storage.local, 'set')
+    document.querySelector<HTMLButtonElement>('#fetchAllIcons')!.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(allCalls).toHaveLength(10)
+    expect(set.mock.calls.length).toBe(0)
+    expect(stub.local['ytRedirectPin.directory']).toEqual(rows)
+    expect(panel('fetchAllIconsStatus').textContent).toContain('10 件中 0 件')
+  })
+
+  it('順番待ち中に別の画面で取得済みになった行は再取得しない', async () => {
+    const { allCalls } = stubFetch(ogImage(ICON_URL) + ogTitle('チャンネル'))
+    const first = entry({ url: FAKE_CHANNEL.url })
+    const second = entry({ url: FAKE_OTHER_CHANNEL.url })
+    await withDirectory([first, second])
+
+    document.querySelector<HTMLButtonElement>('#fetchAllIcons')!.click()
+    const completed = { ...second, iconDataUrl: 'data:image/jpeg;base64,AAAA', channelName: '取得済み' }
+    stub.emitChange('ytRedirectPin.directory', [first, completed])
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(allCalls).toHaveLength(2)
+    expect((stub.local['ytRedirectPin.directory'] as Directory)[1]).toEqual(completed)
+    expect(panel('fetchAllIconsStatus').textContent).toContain('1 件は対象外')
   })
 
   it('待っている間に削除された行を復活させない (F14 / Critical)', async () => {
@@ -725,6 +877,7 @@ describe('アイコン (AC14〜AC20)', () => {
       (e) => e.url === FAKE_OTHER_CHANNEL.url,
     )
     expect(restored).toBeUndefined()
+    expect(pageCallCount).toBe(1)
   })
 
   it('まとめて取得のボタンに件数が出る (AC15)', async () => {
@@ -758,6 +911,76 @@ describe('アイコン (AC14〜AC20)', () => {
     expect(label.textContent).toBe('アイコンと表記名を取得')
     expect(detail.textContent).toMatch(/件/)
     expect(detail.textContent).toMatch(/MB/)
+  })
+
+  it('ID の再試行では解決開始・保存通知・解決終了を超えて一覧を描き直さない', async () => {
+    const rows = Array.from({ length: 100 }, (_, i) => entry({
+      url: `https://www.youtube.com/@sample-${i}`,
+      replyToComment: i < 10,
+    }))
+    await withDirectory(rows)
+    stubFetch(canonical(ID))
+    const append = vi.spyOn(dirList(), 'appendChild')
+    panel('retryChannelIds').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const saved = stub.local['ytRedirectPin.directory'] as Directory
+    expect(saved.filter((row) => row.channelId === ID)).toHaveLength(10)
+    expect(panel('directoryStatus').textContent).toBe('未解決の行はなくなった')
+    expect(append.mock.calls.length).toBeLessThanOrEqual(3 * 10 * rows.length)
+  })
+
+  it('ID の再試行で保存済みの表記名しか取れない行は書き直さない', async () => {
+    const rows = Array.from({ length: 10 }, (_, i) => entry({
+      url: `https://www.youtube.com/@sample-${i}`,
+      replyToComment: true,
+      channelName: '取得済み',
+    }))
+    await withDirectory(rows)
+    const { allCalls } = stubFetch(ogTitle('取得済み'))
+    const set = vi.spyOn(chrome.storage.local, 'set')
+    panel('retryChannelIds').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(allCalls).toHaveLength(rows.length)
+    expect(panel('directoryStatus').textContent).toContain('まだ未解決: 10 件')
+    expect(set.mock.calls.length).toBe(0)
+    expect(stub.local['ytRedirectPin.directory']).toEqual(rows)
+  })
+
+  it('まとめて取得中にコメント返しを ON にしても同じページから ID を控える', async () => {
+    const { pageCalls } = stubFetch(canonical(ID) + ogImage(ICON_URL))
+    const fetchPage = globalThis.fetch
+    let resume!: () => void
+    const pause = new Promise<void>((resolve) => { resume = resolve })
+    globalThis.fetch = async (...args) => {
+      await pause
+      return fetchPage(...args)
+    }
+    await withDirectory([entry({ url: FAKE_CHANNEL.url })])
+    panel('fetchAllIcons').click()
+    rowByHandle(FAKE_CHANNEL.handle).click()
+    dirDetail().querySelector<HTMLInputElement>('input[type="checkbox"]')!.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    resume()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const [saved] = stub.local['ytRedirectPin.directory'] as Directory
+    expect(saved.channelId).toBe(ID)
+    expect(saved.iconDataUrl).toMatch(/^data:image/)
+    expect(pageCalls).toEqual([FAKE_CHANNEL.url])
+  })
+
+  it('コメント返しが OFF でも個別に指定した ID 取得は保存できる', async () => {
+    stubFetch(canonical(ID))
+    await withDirectory([entry({ url: FAKE_CHANNEL.url })])
+    rowByHandle(FAKE_CHANNEL.handle).click()
+    const retry = [...dirDetail().querySelectorAll('button')].find(
+      (button) => button.textContent === 'チャンネル ID を取得',
+    )
+    retry!.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(stub.local['ytRedirectPin.directory']).toMatchObject([{ channelId: ID, replyToComment: false }])
   })
 
   it('ON にするとアイコンも同時に控える (AC14)', async () => {
