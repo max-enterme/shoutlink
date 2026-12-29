@@ -53,7 +53,7 @@ export function orderStudioTabsForTestSend<T extends { lastAccessed?: number }>(
     .map(({ tab }) => tab)
 }
 
-/** 行に返す文言 (AC9 の 6 通り)。`'no-tab'` は options 側だけで起きる */
+/** 行に返す文言 (AC9)。`'no-tab'` は options 側だけで起きる */
 export function testSendResultMessage(
   result: TestSendResponse | { status: 'failed'; reason: 'no-tab' },
 ): string {
@@ -62,6 +62,14 @@ export function testSendResultMessage(
     return `投稿した(配信 ${result.streamId || '(不明)'}): ${result.text}`
   }
   switch (result.reason) {
+    case 'unconfirmed':
+      return '送信結果を確認できません。再送前にチャットを確認してください'
+    case 'empty':
+      return '投稿文が空のため見送りました'
+    case 'draft':
+      return 'チャットの入力内容を守るため送信を見送りました'
+    case 'disabled':
+      return '送信ボタンが使えないため見送りました'
     case 'no-input':
       return 'チャットの入力欄が見つかりませんでした'
     case 'no-tab':

@@ -393,11 +393,11 @@ let bulkIconFetching = false
 // ライブチャットのタブへ直接送る(`handle()` を通らない別経路。判断は `../test-send.ts`)。
 
 /**
- * 行ごとの応答待ち状態(鍵は `directoryKey`)。**どれか 1 行でも応答待ちなら、全行の
- * テスト送信ボタンを無効にする**(AC13 / 006 レビュー #4。1 つしかない入力欄の奪い合いを防ぐ)。
- * 前回の結果メッセージも保つ(応答が来るまでの間は最後の結果を出したままにする)。
+ * **どれか 1 行でも応答待ちなら、全行のテスト送信ボタンを無効にする**(AC13 / 006 レビュー #4。1 つしかない入力欄の奪い合いを防ぐ)。
+ * 行が削除されても送信中の処理は続く。行ごとの表示と応答待ちを別々に持つ。
  */
-const testSendStates = new Map<string, { busy: boolean; message: string | null }>()
+let testSendBusy = false
+const testSendStates = new Map<string, string | null>()
 
 /**
  * ライブチャットのタブを、宛先として先に試す順に並べる(plan.md「宛先タブの決め方」)。
@@ -427,7 +427,7 @@ async function orderedStudioTabs(): Promise<chrome.tabs.Tab[]> {
  * 候補タブへ**先頭から順に**送り、**最初に応答したところで打ち切る**
  * (打ち切らないと複数タブへ二重投稿する)。コンテントスクリプトが入っていないタブ・
  * 応答するフレームが無いタブは接続エラーで落ちるだけで、投稿の副作用は起きない。
- * どれも応答しなければ `no-tab`(options 側だけで起きる理由 / plan.md)。
+ * どのタブにも受け手がなければ `no-tab`(options 側だけで起きる理由 / plan.md)。
  */
 async function sendTestSend(
   kind: TestSendKind,
@@ -439,14 +439,23 @@ async function sendTestSend(
   const request: TestSendRequest = { type: TEST_SEND_TYPE, kind, url }
   for (const tab of await orderedStudioTabs()) {
     if (tab.id === undefined) continue
+    let timer: number | undefined
     try {
-      const response = (await chrome.tabs.sendMessage(tab.id, request)) as
-        | TestSendResponse
-        | undefined
-      if (response) return response
-    } catch {
-      // ⚠️ コンテントスクリプトが入っていない(= ライブチャットではない) Studio タブ。
-      //    `sendMessage` は接続エラーで落ちるだけで、次のタブへ進めばよい
+      // 送信操作と画面への反映待ちに余裕を持たせ、結果不明なら再送しない。
+      const response = await Promise.race([
+        chrome.tabs.sendMessage(tab.id, request) as Promise<TestSendResponse | undefined>,
+        new Promise<undefined>((resolve) => {
+          timer = window.setTimeout(resolve, 15_000)
+        }),
+      ])
+      if (!response) throw new Error('送信結果を確認できなかった')
+      return response
+    } catch (err) {
+      // 受け手がいないと分かる場合だけ次へ進む。投稿後、応答前にタブが閉じることもある。
+      if (err instanceof Error && /Receiving end does not exist|No tab with id/.test(err.message)) continue
+      throw err
+    } finally {
+      clearTimeout(timer)
     }
   }
   return { status: 'failed', reason: 'no-tab' }
@@ -776,7 +785,7 @@ function renderDirDetailHeader(entry: DirectoryEntry | null): void {
  * 選んでいる行の入力欄はここにしか無い(左は表示専用 / AC9)ので、`liveRows` への push も
  * ここで行う(左の表示専用の行ぶんは `renderDirectory` 側で push する)。
  */
-function renderDirDetail(entry: DirectoryEntry | null, anyTestSendBusy = false): void {
+function renderDirDetail(entry: DirectoryEntry | null): void {
   renderDirDetailHeader(entry)
   dirDetail.textContent = ''
   if (!entry) {
@@ -990,30 +999,28 @@ function renderDirDetail(entry: DirectoryEntry | null, anyTestSendBusy = false):
 
   // --- テスト送信 (T9 / AC7 / AC9 / AC10 / AC13) -----------------------------
   // **選んだ行だけに出す**(確定値 A)。保存済みの内容で、履歴を残さず実際に投稿する。
-  const testSendState = testSendStates.get(key) ?? { busy: false, message: null }
+  const lastResult = testSendStates.get(key) ?? null
   const availability = testSendAvailability(entry)
 
   const runTestSend = (kind: TestSendKind): void => {
-    if (testSendStates.get(key)?.busy) return
-    testSendStates.set(key, { busy: true, message: testSendState.message })
+    if (testSendBusy) return
+    testSendBusy = true
+    testSendStates.set(key, null)
     renderDirectory()
     const finish = (message: string): void => {
       // **応答が返る前にこの行が削除されていたら書き戻さない** — `captureRowDrafts` が
       // 既に掃除した後に書き戻すと、以後 `liveRows` に無いので二度と掃除されず、
       // 同じ URL を登録し直すと前の行の結果がそのまま出る(006 レビュー #9)
-      if (!findEntry(directory, entry.url)) return
-      testSendStates.set(key, { busy: false, message })
+      testSendBusy = false
+      if (testSendStates.has(key)) testSendStates.set(key, message)
       renderDirectory()
     }
     void sendTestSend(kind, entry.url).then(
       (result) => finish(testSendResultMessage(result)),
       (err) => {
-        // `sendTestSend` 内で握っているのは `chrome.tabs.sendMessage` の reject(応答フレームが
-        // 無いタブを飛ばすため)だけで、`chrome.tabs.query` など他の失敗はここまで抜けてくる。
-        // 無防備だと `.then` の成功側が走らず、この行のボタンが `busy: true` の
-        // まま固まる(006 レビュー #3)。**必ず busy を戻す**
+        // タブの検索や応答の受け取りに失敗しても、必ず応答待ちを解除する。
         log.error('テスト送信で例外が起きた:', err)
-        finish('テスト送信に失敗しました')
+        finish(testSendResultMessage({ status: 'failed', reason: 'unconfirmed' }))
       },
     )
   }
@@ -1027,7 +1034,7 @@ function renderDirDetail(entry: DirectoryEntry | null, anyTestSendBusy = false):
   // ⚠️ 押し間違いの実害があるので、**実際に投稿される**ことが分かる文言にする(配信中は視聴者に見える)
   testSendRedirect.title =
     '保存済みの返礼文を、開いているライブチャットへ実際に投稿します(履歴には残りません)'
-  testSendRedirect.disabled = anyTestSendBusy
+  testSendRedirect.disabled = testSendBusy
   testSendRedirect.addEventListener('click', () => runTestSend('redirect'))
   testSendRow.appendChild(testSendRedirect)
 
@@ -1035,7 +1042,7 @@ function renderDirDetail(entry: DirectoryEntry | null, anyTestSendBusy = false):
   const testSendComment = document.createElement('button')
   testSendComment.type = 'button'
   testSendComment.textContent = 'コメント返しをテスト送信'
-  testSendComment.disabled = anyTestSendBusy || !commentAvailability.enabled
+  testSendComment.disabled = testSendBusy || !commentAvailability.enabled
   testSendComment.title = commentAvailability.enabled
     ? '保存済みのコメント返しを、開いているライブチャットへ実際に投稿します(履歴には残りません)'
     : commentAvailability.reason
@@ -1044,10 +1051,10 @@ function renderDirDetail(entry: DirectoryEntry | null, anyTestSendBusy = false):
 
   dirDetail.appendChild(testSendRow)
 
-  if (testSendState.message) {
+  if (lastResult) {
     const testSendResult = document.createElement('p')
     testSendResult.className = 'test-send-result'
-    testSendResult.textContent = testSendState.message
+    testSendResult.textContent = lastResult
     dirDetail.appendChild(testSendResult)
   }
 
@@ -1120,11 +1127,6 @@ function renderDirectory(): void {
     dirDetail.scrollTop = dirDetailScrollTop
     return
   }
-
-  // **どれか 1 行でも応答待ちなら、全行のテスト送信ボタンを無効にする** (AC13 / 006 レビュー #4)。
-  // 二度押し防止が行ごとだと、行 A が `postMessage` の要素確認で待っている間に行 B を押せてしまい、
-  // 1 つしかない入力欄を奪い合う(`inFlight` は main.ts 側の枠取りで、options 側でも押させない)
-  const anyTestSendBusy = [...testSendStates.values()].some((state) => state.busy)
 
   /** 選んでいる行のエントリ。**絞り込みで左に無くても探す**(AC11: 右は残す) */
   let selectedEntry: DirectoryEntry | null = null
@@ -1240,7 +1242,7 @@ function renderDirectory(): void {
     }
   }
 
-  renderDirDetail(selectedEntry, anyTestSendBusy)
+  renderDirDetail(selectedEntry)
 
   renderAlwaysOnNotices()
   renderFetchAllIcons()

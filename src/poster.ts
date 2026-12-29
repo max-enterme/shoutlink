@@ -16,13 +16,15 @@ export type PostOutcome =
       /** 投稿後に特定できた自分のメッセージ要素。特定できなければ null(固定はスキップされる) */
       element: HTMLElement | null
     }
-  | { status: 'failed'; reason: 'no-input' }
+  | { status: 'failed'; reason: 'no-input' | 'empty' | 'draft' | 'disabled' }
 
 export type PostOptions = {
   root?: ParentNode
   /** 自分のメッセージが DOM に現れるのを待つ上限 */
   confirmTimeoutMs?: number
   confirmIntervalMs?: number
+  /** テスト送信では前回の同じ文が残っていても、新しい投稿を待つ。 */
+  onlyNewMessages?: boolean
 }
 
 /**
@@ -33,17 +35,21 @@ export type PostOptions = {
  */
 function setInputValue(input: HTMLElement, text: string): void {
   if (input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement) {
-    input.focus()
     input.value = text
     input.dispatchEvent(new Event('input', { bubbles: true }))
     return
   }
 
-  input.focus()
   input.textContent = text
   input.dispatchEvent(
     new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }),
   )
+}
+
+function inputText(input: HTMLElement): string {
+  return input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement
+    ? input.value
+    : input.textContent ?? ''
 }
 
 function isDisabled(el: HTMLElement): boolean {
@@ -52,7 +58,7 @@ function isDisabled(el: HTMLElement): boolean {
 }
 
 /**
- * Enter キーによる送信。送信ボタンが見つからない / 無効なときのフォールバック。
+ * Enter キーによる送信。送信ボタンが見つからないときのフォールバック。
  * TODO(T1): 実 DOM で要確認。
  */
 function pressEnter(input: HTMLElement): void {
@@ -68,10 +74,15 @@ function pressEnter(input: HTMLElement): void {
  * TODO(T1): 実 DOM で要確認。本来は投稿者が自分であることも見るべきだが、
  *           自分のチャンネルを DOM から特定する手段が未確認のため本文一致だけで判定している。
  */
-function findOwnMessage(root: ParentNode, text: string): HTMLElement | null {
+function findOwnMessage(
+  root: ParentNode,
+  text: string,
+  previous?: ReadonlySet<HTMLElement>,
+): HTMLElement | null {
   const needle = text.replace(/\s+/g, ' ').trim()
   if (!needle) return null
   for (const message of getChatMessages(root).reverse()) {
+    if (previous?.has(message)) continue
     if (getMessageText(message).includes(needle)) return message
   }
   return null
@@ -92,25 +103,36 @@ export async function postMessage(text: string, opts: PostOptions = {}): Promise
     return { status: 'failed', reason: 'no-input' }
   }
 
+  if (!text.trim()) return { status: 'failed', reason: 'empty' }
+
+  // 絵文字だけの下書きは textContent が空のこともある。
+  const hasDraft = () => inputText(input) !== '' || input.querySelector('img') !== null
+  if (hasDraft()) return { status: 'failed', reason: 'draft' }
+  input.focus()
+  if (getChatInput(root) !== input || hasDraft()) return { status: 'failed', reason: 'draft' }
   setInputValue(input, text)
 
   const sendButton = getSendButton(root)
-  if (sendButton && !isDisabled(sendButton)) {
-    sendButton.click()
-  } else if (sendButton) {
-    // 無効に見えても、入力反映が非同期なだけの可能性がある。少し待って再試行し、
-    // それでも駄目なら Enter で送る。
-    const enabled = await waitFor(
-      () => (isDisabled(sendButton) ? null : sendButton),
-      { timeoutMs: 1000, intervalMs: 100 },
-    )
-    if (enabled) enabled.click()
-    else pressEnter(input)
-  } else {
-    pressEnter(input)
+  if (sendButton && isDisabled(sendButton)) {
+    await waitFor(() => (isDisabled(sendButton) ? null : sendButton), {
+      timeoutMs: 1000, intervalMs: 100,
+    })
   }
 
-  const element = await waitFor(() => findOwnMessage(root, text), {
+  // 入力の反映待ちに書き足された文や、差し替わった入力欄には触れない。
+  if (getChatInput(root) !== input || inputText(input) !== text || input.querySelector('img')) {
+    return { status: 'failed', reason: 'draft' }
+  }
+  if (getSendButton(root) !== sendButton || (sendButton && isDisabled(sendButton))) {
+    // 自分で入れた文だけを戻す。無効なボタンを Enter で迂回しない。
+    setInputValue(input, '')
+    return { status: 'failed', reason: 'disabled' }
+  }
+  const previous = opts.onlyNewMessages ? new Set(getChatMessages(root)) : undefined
+  if (sendButton) sendButton.click()
+  else pressEnter(input)
+
+  const element = await waitFor(() => findOwnMessage(root, text, previous), {
     timeoutMs: opts.confirmTimeoutMs ?? 5000,
     intervalMs: opts.confirmIntervalMs ?? 250,
   })

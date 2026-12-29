@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CONFIG } from '../src/config'
 import { initialForAvatar } from '../src/directory'
 import type { Directory, DirectoryEntry } from '../src/directory'
@@ -121,6 +121,100 @@ function rowByHandle(handleText: string): HTMLElement {
   if (!found) throw new Error(`行が見つからない: ${handleText}`)
   return found
 }
+
+describe('テスト送信の宛先 (006 AC13)', () => {
+  it('送信中の行を消しても応答までは他の送信を止め、再登録した行に前の結果を出さない', async () => {
+    const first = entry({ url: FAKE_CHANNEL.url })
+    const second = entry({ url: FAKE_OTHER_CHANNEL.url })
+    await withDirectory([first, second])
+    let finish!: () => void
+    const sent = new Promise<void>((resolve) => { finish = resolve })
+    Object.assign(chrome.tabs, {
+      query: async () => [{ id: 1 }],
+      sendMessage: async () => {
+        await sent
+        return { status: 'posted', text: '前の行への投稿', streamId: 'stream' }
+      },
+    })
+    const sendButton = () => dirDetail().querySelector<HTMLButtonElement>('.test-send button')!
+    rowByHandle(FAKE_CHANNEL.handle).click()
+    sendButton().click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    stub.emitChange('ytRedirectPin.directory', [second])
+    rowByHandle(FAKE_OTHER_CHANNEL.handle).click()
+    expect(sendButton().disabled).toBe(true)
+    stub.emitChange('ytRedirectPin.directory', [first, second])
+    rowByHandle(FAKE_CHANNEL.handle).click()
+    finish()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(sendButton().disabled).toBe(false)
+    expect(dirDetail().querySelector('.test-send-result')).toBeNull()
+  })
+
+  it('応答がないときは15秒で待つのをやめ、次のタブに再送しない', async () => {
+    await withDirectory([entry({ url: FAKE_CHANNEL.url })])
+    const sendMessage = vi.fn(() => new Promise(() => {}))
+    Object.assign(chrome.tabs, { query: async () => [{ id: 1 }, { id: 2 }], sendMessage })
+    rowByHandle(FAKE_CHANNEL.handle).click()
+    const button = () => dirDetail().querySelector<HTMLButtonElement>('.test-send button')!
+    vi.useFakeTimers()
+    try {
+      button().click()
+      await vi.advanceTimersByTimeAsync(14_999)
+      expect(button().disabled).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(button().disabled).toBe(false)
+      expect(sendMessage).toHaveBeenCalledOnce()
+      expect(dirDetail().querySelector('.test-send-result')?.textContent).toContain('確認できません')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('応答が空でも別のタブには送らない', async () => {
+    await withDirectory([entry({ url: FAKE_CHANNEL.url })])
+    const calls: number[] = []
+    Object.assign(chrome.tabs, {
+      query: async () => [{ id: 1 }, { id: 2 }],
+      sendMessage: async (id: number) => { calls.push(id) },
+    })
+    rowByHandle(FAKE_CHANNEL.handle).click()
+    dirDetail().querySelector<HTMLButtonElement>('.test-send button')!.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(calls).toEqual([1])
+    expect(dirDetail().querySelector('.test-send-result')?.textContent).toContain('確認できません')
+  })
+
+  async function sendWithFirstError(error: string): Promise<number[]> {
+    await withDirectory([entry({ url: FAKE_CHANNEL.url })])
+    const calls: number[] = []
+    Object.assign(chrome.tabs, {
+      query: async () => [{ id: 1 }, { id: 2 }],
+      sendMessage: async (tabId: number) => {
+        calls.push(tabId)
+        if (tabId === 1) throw new Error(error)
+        return { status: 'posted', text: 'テスト', streamId: 'stream-2' }
+      },
+    })
+    rowByHandle(FAKE_CHANNEL.handle).click()
+    dirDetail().querySelector<HTMLButtonElement>('.test-send button')!.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(dirDetail().querySelector<HTMLButtonElement>('.test-send button')!.disabled).toBe(false)
+    return calls
+  }
+
+  it('応答前にタブを閉じたときは投稿済みの可能性があるので別の配信に再送しない', async () => {
+    const calls = await sendWithFirstError(
+      'A listener indicated an asynchronous response by returning true, but the message channel closed before a response was received',
+    )
+    expect(calls).toEqual([1])
+  })
+
+  it('受信側のない Studio タブは飛ばして次を試す', async () => {
+    const calls = await sendWithFirstError('Could not establish connection. Receiving end does not exist.')
+    expect(calls).toEqual([1, 2])
+  })
+})
 
 describe('辞書の左右分割 (AC6〜AC13)', () => {
   it('左に全行が出て caret が無い (AC6)', async () => {
