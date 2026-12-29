@@ -106,3 +106,51 @@ it('テスト送信で同じ文面が残っているときは新しい投稿が�
   const result = await postMessage('テスト', { ...FAST, onlyNewMessages: true })
   expect(result.status === 'posted' && result.element).toBe(next)
 })
+
+describe('下書きの判定が返礼を止めすぎない', () => {
+  beforeEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  it('入れた絵文字をチャット側が画像に置き換えても、下書きと取り違えずに送る', async () => {
+    const { items, input, sendButton } = mountChatShell()
+    input.addEventListener('input', () => {
+      input.innerHTML = input.innerHTML.replace('🎉', '<img alt="🎉">')
+    })
+    sendButton.addEventListener('click', () => {
+      items.appendChild(makeChatMessage('ありがとう', 'me'))
+      input.textContent = ''
+    })
+    expect((await postMessage('ありがとう🎉', FAST)).status).toBe('posted')
+    expect(items.textContent).toContain('ありがとう')
+  })
+
+  it('送れずに残った自分の文は片付け、次の返礼を止めない', async () => {
+    const { items, input, sendButton } = mountChatShell()
+    expect(await postMessage('1 人目', FAST)).toEqual({ status: 'posted', element: null })
+    expect(input.textContent).toBe('')
+    sendButton.addEventListener('click', () => {
+      items.appendChild(makeChatMessage(input.textContent ?? '', 'me'))
+    })
+    expect(await postMessage('2 人目', FAST)).toMatchObject({ status: 'posted', element: expect.anything() })
+  })
+
+  it('空白だけが残った入力欄は下書きとみなさない', async () => {
+    const { input } = mountChatShell()
+    input.innerHTML = '\n<br>'
+    expect((await postMessage('やあ', FAST)).status).toBe('posted')
+  })
+
+  it('有効になるときに送信ボタンが作り直されても送る', async () => {
+    const { items, input, sendButton } = mountChatShell()
+    sendButton.disabled = true
+    setTimeout(() => {
+      const next = document.createElement('button')
+      next.addEventListener('click', () => {
+        items.appendChild(makeChatMessage(input.textContent ?? '', 'me'))
+      })
+      sendButton.replaceWith(next)
+    }, 50)
+    expect(await postMessage('やあ', FAST)).toMatchObject({ status: 'posted', element: expect.anything() })
+  })
+})

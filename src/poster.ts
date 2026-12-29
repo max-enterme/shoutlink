@@ -46,10 +46,12 @@ function setInputValue(input: HTMLElement, text: string): void {
   )
 }
 
+/** 入力欄の文。画像になった絵文字は代替テキストで数える。 */
 function inputText(input: HTMLElement): string {
-  return input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement
-    ? input.value
-    : input.textContent ?? ''
+  if (input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement) return input.value
+  const copy = input.cloneNode(true) as HTMLElement
+  for (const img of copy.querySelectorAll('img')) img.replaceWith(img.alt)
+  return copy.textContent ?? ''
 }
 
 function isDisabled(el: HTMLElement): boolean {
@@ -106,24 +108,28 @@ export async function postMessage(text: string, opts: PostOptions = {}): Promise
   if (!text.trim()) return { status: 'failed', reason: 'empty' }
 
   // 絵文字だけの下書きは textContent が空のこともある。
-  const hasDraft = () => inputText(input) !== '' || input.querySelector('img') !== null
+  const hasDraft = () => inputText(input).trim() !== '' || input.querySelector('img') !== null
   if (hasDraft()) return { status: 'failed', reason: 'draft' }
   input.focus()
   if (getChatInput(root) !== input || hasDraft()) return { status: 'failed', reason: 'draft' }
   setInputValue(input, text)
+  // 入れた文をチャット側が整形する(絵文字を画像にする等)ことがあるので、直後の状態も自分の文とみなす。
+  const placed = inputText(input)
+  const holdsOwnText = () =>
+    getChatInput(root) === input && [text, placed].includes(inputText(input))
 
-  const sendButton = getSendButton(root)
+  let sendButton = getSendButton(root)
   if (sendButton && isDisabled(sendButton)) {
-    await waitFor(() => (isDisabled(sendButton) ? null : sendButton), {
-      timeoutMs: 1000, intervalMs: 100,
-    })
+    // 有効になるときにボタンが作り直されることもあるので、毎回探し直す。
+    await waitFor(() => {
+      sendButton = getSendButton(root)
+      return sendButton && !isDisabled(sendButton) ? sendButton : null
+    }, { timeoutMs: 1000, intervalMs: 100 })
   }
 
   // 入力の反映待ちに書き足された文や、差し替わった入力欄には触れない。
-  if (getChatInput(root) !== input || inputText(input) !== text || input.querySelector('img')) {
-    return { status: 'failed', reason: 'draft' }
-  }
-  if (getSendButton(root) !== sendButton || (sendButton && isDisabled(sendButton))) {
+  if (!holdsOwnText()) return { status: 'failed', reason: 'draft' }
+  if (sendButton && isDisabled(sendButton)) {
     // 自分で入れた文だけを戻す。無効なボタンを Enter で迂回しない。
     setInputValue(input, '')
     return { status: 'failed', reason: 'disabled' }
@@ -137,6 +143,10 @@ export async function postMessage(text: string, opts: PostOptions = {}): Promise
     intervalMs: opts.confirmIntervalMs ?? 250,
   })
 
-  if (!element) log.warn('投稿したメッセージ要素を特定できなかった。固定はスキップされる')
+  if (!element) {
+    log.warn('投稿したメッセージ要素を特定できなかった。固定はスキップされる')
+    // 送れずに残った自分の文を下書きと取り違えると、以後の返礼が全部止まる。
+    if (holdsOwnText()) setInputValue(input, '')
+  }
   return { status: 'posted', element }
 }
