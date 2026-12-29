@@ -254,13 +254,7 @@ export function extractCommentAuthor(
 
 /** 1 日の分数 */
 const MINUTES_PER_DAY = 24 * 60
-/**
- * 日付が無いので、これ以上離れて見える値は「読めなかった」に倒す。
- *
- * ⚠️ **先に ±12 時間へ折り返しているので、ここに当たるのは「ちょうど 12 時間差」だけ。**
- *    13 時間前のコメントは折り返して「1 時間後」に見えるため `after` になる
- *    (投稿の可否は `unreadable` と同じく猶予任せなので挙動は変わらない)。
- */
+/** 日付が無いので、前後を区別できない時刻は「読めなかった」に倒す。 */
 const MAX_MINUTE_DISTANCE = 12 * 60
 
 /**
@@ -314,6 +308,7 @@ export function judgeFreshness(
   timestampText: string | null,
   startedAt: number,
   nowDate: Date = new Date(startedAt),
+  detectedAt: number = startedAt,
 ): Freshness {
   if (timestampText == null) return 'missing'
   const minutes = parseClockText(timestampText)
@@ -325,6 +320,13 @@ export function judgeFreshness(
   if (diff > MINUTES_PER_DAY / 2) diff -= MINUTES_PER_DAY
   if (diff < -MINUTES_PER_DAY / 2) diff += MINUTES_PER_DAY
   if (Math.abs(diff) >= MAX_MINUTE_DISTANCE) return 'unreadable'
+  // 13 時間後は折り返すと 11 時間前に見える。古いコメントの再挿入を
+  // 広く許さず、検知した分と、分をまたいで届いた直前の分だけを救う。
+  if (diff < 0 && detectedAt - startedAt >= MAX_MINUTE_DISTANCE * 60_000) {
+    const detected = new Date(detectedAt)
+    const current = detected.getHours() * 60 + detected.getMinutes()
+    if ((current - minutes + MINUTES_PER_DAY) % MINUTES_PER_DAY <= 1) return 'unreadable'
+  }
   return diff < 0 ? 'before' : 'after'
 }
 
@@ -346,6 +348,7 @@ export function isFreshComment(
     author.timestampText,
     observeStartedAt,
     startedAtDate ?? new Date(observeStartedAt),
+    author.detectedAt,
   )
   if (freshness === 'missing') return { fresh: false, freshness }
   if (freshness === 'before') return { fresh: false, freshness }

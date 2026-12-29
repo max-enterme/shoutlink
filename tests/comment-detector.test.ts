@@ -362,6 +362,16 @@ describe('isFreshComment (AC9)', () => {
     expect(isFreshComment(author({}), startedAt).fresh).toBe(true)
   })
 
+  it('年をまたいで監視を続けても、13 時間後に届いた今の分のコメントを捨てない', () => {
+    const start = new Date(2026, 11, 31, 17, 20, 45).getTime()
+    const detectedAt = new Date(2027, 0, 1, 6, 20, 5).getTime()
+    const current = author({ timestampText: '6:20 AM', detectedAt })
+    expect(isFreshComment(current, start)).toEqual({ fresh: true, freshness: 'unreadable' })
+    expect(isFreshComment({ ...current, timestampText: '6:19 AM' }, start).fresh).toBe(true)
+    expect(isFreshComment({ ...current, timestampText: '5:19 PM' }, start).fresh).toBe(false)
+    expect(isFreshComment({ ...current, timestampText: '5:50 AM' }, start).fresh).toBe(false)
+  })
+
   it('**猶予の中は反応しない**(起動直後の一斉投稿を止める)', () => {
     expect(isFreshComment(author({ detectedAt: startedAt + 1 }), startedAt).fresh).toBe(false)
   })
