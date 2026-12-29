@@ -9,10 +9,7 @@
 //   npm run site-assets
 import { readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const dist = path.join(root, 'dist')
+import { distDir as dist } from './paths.mjs'
 
 // --- 小プロモタイル 440x280 -----------------------------------------------
 
@@ -197,5 +194,4 @@ await writeFile(
   optionsHtml.replace(marker, MOCK + '    ' + marker),
 )
 
-console.log('wrote dist/_site-ogp.html (440x280)')
-console.log('wrote dist/_site-options.html (1280x800 で撮る)')
+console.log('撮影用の _site-ogp.html (440x280) と _site-options.html (1280x800) をビルド先に作成しました')
