@@ -327,6 +327,19 @@ describe('辞書の左右分割 (AC6〜AC13)', () => {
     expect(handleIndex).toBeGreaterThan(0)
   })
 
+  it('呼び名の変換を確定する Enter では辞書に登録しない', async () => {
+    const input = panel('newHandle') as HTMLInputElement
+    const nickname = panel('newNickname') as HTMLInputElement
+    input.value = FAKE_CHANNEL.handle
+    nickname.value = '配信者'
+    nickname.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true }))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(stub.local['ytRedirectPin.directory']).toEqual([])
+    nickname.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(stub.local['ytRedirectPin.directory']).toHaveLength(1)
+  })
+
   // ⚠ **plan.md のテストケース表は「保存される」としているが、これは現行の
   //    `validateEntryMessage`(message-field.ts)の挙動と食い違う。**自由文が
   //    `MAX_ENTRY_MESSAGE_LENGTH`(200)を超えると保存はされない

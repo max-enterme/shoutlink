@@ -1270,7 +1270,7 @@ addEntry.addEventListener('click', () => {
 
 for (const input of [newHandle, newNickname]) {
   input.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter') addEntry.click()
+    if (ev.key === 'Enter' && !ev.isComposing) addEntry.click()
   })
 }
 

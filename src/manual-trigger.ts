@@ -182,7 +182,7 @@ export function mountManualTrigger(opts: ManualTriggerOptions): ManualTriggerHan
   }
 
   const onKey = (ev: KeyboardEvent): void => {
-    if (ev.key === 'Enter') onRun()
+    if (ev.key === 'Enter' && !ev.isComposing) onRun()
   }
 
   toggle.addEventListener('click', onToggle)

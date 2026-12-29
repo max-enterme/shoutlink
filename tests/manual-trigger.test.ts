@@ -96,6 +96,18 @@ describe('mountManualTrigger', () => {
     ])
   })
 
+  it('表示名の変換を確定する Enter では投稿せず、確定後の Enter では投稿する', () => {
+    const onTrigger = vi.fn()
+    mountManualTrigger({ onTrigger })
+    const { url, name } = ui()
+    url.value = FAKE_CHANNEL.url
+    name.value = '配信者'
+    name.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true }))
+    expect(onTrigger).not.toHaveBeenCalled()
+    name.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+    expect(onTrigger).toHaveBeenCalledOnce()
+  })
+
   it('解釈できない入力では発火せず、UI にだけ出す', () => {
     const onTrigger = vi.fn()
     mountManualTrigger({ onTrigger })
