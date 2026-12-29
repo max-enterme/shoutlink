@@ -340,10 +340,48 @@ function setDirectoryStatus(message: string): void {
   directoryStatus.textContent = message
 }
 
-async function persistDirectory(message: string): Promise<void> {
-  await saveDirectory(directory)
-  renderDirectory()
-  setDirectoryStatus(message)
+// 同じ画面からの変更は順番に、直前に保存できた辞書にだけ適用する。
+// 書き込み前に directory を変えると、失敗した内容が別の行の保存に混ざる。
+let writing = Promise.resolve()
+function writeDirectory(update: (current: Directory) => Directory): Promise<boolean> {
+  const result = writing.then(async () => {
+    const current = directory
+    const next = update(current)
+    if (next === current) return false
+    await saveDirectory(next)
+    if (directory === current) directory = next // 待っている間の変更通知を戻さない
+    return true
+  })
+  writing = result.then(() => {}, () => {})
+  return result
+}
+
+let editFailures = 0
+function reportSaveFailure(err: unknown): void {
+  editFailures++
+  log.error('辞書の保存に失敗した:', err)
+  setDirectoryStatus('辞書を保存できませんでした。空き容量を確認して、もう一度お試しください')
+}
+
+async function persistDirectory(
+  message: string,
+  update: (current: Directory) => Directory,
+  existingUrl?: string,
+): Promise<boolean> {
+  const failuresBefore = editFailures
+  try {
+    const saved = await writeDirectory((current) =>
+      existingUrl && !findEntry(current, existingUrl) ? current : update(current),
+    )
+    // すぐ次の行を編集した場合も、直前の保存失敗を成功表示で隠さない。
+    if (saved && failuresBefore === editFailures) setDirectoryStatus(message)
+    return saved
+  } catch (err) {
+    reportSaveFailure(err)
+    return false
+  } finally {
+    renderDirectory()
+  }
 }
 
 // --- チャンネル ID の解決 (AC17) --------------------------------------------
@@ -359,13 +397,15 @@ async function persistDirectory(message: string): Promise<void> {
  * (`resolveEntryChannelId` と `fetchAllIcons` の両方がここに足す / F16)。
  */
 const resolvingKeys = new Set<string>()
+// まとめて取得中に同じ行で ID を要求されたときだけ、進行中の取得結果を共有する。
+const bulkPages = new Map<string, ReturnType<typeof resolveChannelPage>>()
 
 /**
- * いま**チャンネル ID を**解決している行(鍵は `directoryKey`)。**表示専用**で、
+ * いま**チャンネル ID を**解決している行(鍵は `directoryKey`)。表示と二重処理の防止に使い、
  * `resolvingKeys` とは別に持つ(F17)。
  *
  * ⚠️ **`resolvingKeys` をそのまま「解決中…」の表示に使わない。**`fetchAllIcons` は
- *    `want.channelId: false` でも `resolvingKeys` に足すので、それをそのまま使うと
+ *    ID の保存を頼まれていなくても `resolvingKeys` に足すので、それをそのまま使うと
  *    「アイコンだけ取りに行っている行」にまで「チャンネル ID を解決中…」と出て、
  *    既に持っている `channelId` の表示を隠してしまう(この塊が作った退行)。
  */
@@ -381,6 +421,7 @@ const channelIdErrors = new Map<string, string>()
 
 /** 「まとめて再試行」が走っているか。**重ねて押させない** */
 let bulkResolving = false
+let bulkSaveFailed = false
 
 /**
  * 「アイコンと表記名を取得」が走っているか。**`bulkResolving` とは別のフラグ**
@@ -478,12 +519,13 @@ function renderChannelIdRetryAll(): void {
  */
 async function resolveEntryChannelId(url: string, wantIcon: boolean): Promise<void> {
   const key = directoryKey(url)
-  if (resolvingKeys.has(key)) return
+  const bulkPage = bulkPages.get(key)
+  if (resolvingChannelIdKeys.has(key) || (resolvingKeys.has(key) && !bulkPage)) return
   const before = findEntry(directory, url)
   if (!before) return
   const want = {
     channelId: needsChannelIdResolution(before),
-    icon: wantIcon && before.iconDataUrl === '',
+    icon: !bulkPage && wantIcon && before.iconDataUrl === '',
   }
   if (!want.channelId && !want.icon) return
 
@@ -504,46 +546,42 @@ async function resolveEntryChannelId(url: string, wantIcon: boolean): Promise<vo
     renderDirectory()
     setDirectoryStatus(`${handle} のチャンネル情報を取りに行っている…`)
 
-    const result = await resolveChannelPage(url, want)
+    // アイコンと表記名の保存はまとめて取得側に任せる。
+    const result = bulkPage
+      ? { channelId: (await bulkPage).channelId, icon: null, name: '' }
+      : await resolveChannelPage(url, want)
     // **待っている間に消えた / 別タブで変わった行には書かない**
-    if (!findEntry(directory, url)) return
+    const current = findEntry(directory, url)
+    if (!current) return
 
-    let changed = false
     const parts: string[] = []
-    if (result.channelId) {
-      if (result.channelId.status === 'failed') {
-        channelIdErrors.set(key, result.channelId.reason)
-        parts.push(`チャンネル ID を取得できなかった (${result.channelId.reason})`)
-      } else {
-        directory = upsertChannelId(directory, url, result.channelId.channelId)
-        changed = true
-        parts.push(`チャンネル ID を保存した (${result.channelId.channelId})`)
-      }
+    const { channelId, icon, name } = result
+    if (!current.channelId && channelId?.status === 'failed') {
+      channelIdErrors.set(key, channelId.reason)
+      parts.push(`チャンネル ID を取得できなかった (${channelId.reason})`)
     }
-    if (result.icon) {
-      if (result.icon.status === 'resolved') {
-        directory = upsertChannelIcon(directory, url, result.icon.dataUrl)
-        changed = true
+    if (icon?.status === 'failed') parts.push(`アイコンを取得できなかった (${icon.reason})`)
+    await writeDirectory((rows) => {
+      const latest = findEntry(rows, url)
+      if (!latest) return rows
+      let next = rows
+      if (!latest.channelId && channelId && channelId.status !== 'failed') {
+        next = upsertChannelId(next, url, channelId.channelId)
+        parts.push(`チャンネル ID を保存した (${channelId.channelId})`)
+      }
+      if (!latest.iconDataUrl && icon?.status === 'resolved') {
+        next = upsertChannelIcon(next, url, icon.dataUrl)
         parts.push('アイコンを保存した')
-      } else {
-        parts.push(`アイコンを取得できなかった (${result.icon.reason})`)
       }
-    }
-    // **HTML を取ったなら常に表記名も控える (007)。**`want` に名前用のフラグは無いので、
-    // `channelId` / `icon` のどちらかを要求していれば `result.name` が入りうる。
-    // 空なら「取れなかった」ではなく「HTML を取らなかった」の可能性もあるため、状態表示には出さない
-    if (result.name) {
-      directory = upsertChannelName(directory, url, result.name)
-      changed = true
-    }
-
-    if (changed) {
-      await persistDirectory(`${handle}: ${parts.join(' / ')}`)
-    } else {
-      setDirectoryStatus(`${handle}: ${parts.join(' / ')}`)
-    }
+      if (name && !latest.channelName) next = upsertChannelName(next, url, name)
+      return next
+    })
+    if (parts.length) setDirectoryStatus(`${handle}: ${parts.join(' / ')}`)
+  } catch (err) {
+    reportSaveFailure(err)
+    if (bulkResolving) bulkSaveFailed = true
   } finally {
-    resolvingKeys.delete(key)
+    if (!bulkPage) resolvingKeys.delete(key)
     resolvingChannelIdKeys.delete(key)
     // 「解決中…」の表示と、失敗の理由を反映する。**成否に関わらず必ず描き直す**
     renderDirectory()
@@ -559,17 +597,22 @@ async function resolveEntryChannelId(url: string, wantIcon: boolean): Promise<vo
 async function retryUnresolvedChannelIds(): Promise<void> {
   if (bulkResolving) return
   bulkResolving = true
+  bulkSaveFailed = false
   renderChannelIdRetryAll()
   try {
     // 走っている間に `directory` は差し替わるので、対象は**先に確定させる**
-    for (const entry of [...unresolvedChannelIdEntries(directory)]) {
+    for (const { url } of unresolvedChannelIdEntries(directory)) {
       // **アイコンは要求しない**(plan.md「通信の約束を変えない」の表)。
       // 対象は「コメントに反応する」が ON で未解決の行だけで、アイコンの対象(全行)とは別
-      await resolveEntryChannelId(entry.url, false)
+      if (findEntry(directory, url)?.replyToComment) await resolveEntryChannelId(url, false)
     }
   } finally {
     bulkResolving = false
     renderChannelIdRetryAll()
+  }
+  if (bulkSaveFailed) {
+    setDirectoryStatus('一部のチャンネル情報を保存できませんでした。空き容量を確認してください')
+    return
   }
   const left = unresolvedChannelIdEntries(directory).length
   setDirectoryStatus(
@@ -645,52 +688,59 @@ function renderFetchAllIcons(): void {
  */
 async function fetchAllIcons(): Promise<void> {
   if (bulkIconFetching) return
-  const targets = [...iconFetchTargets()]
+  const targets = iconFetchTargets().map((entry) => entry.url)
   if (targets.length === 0) return
 
   bulkIconFetching = true
   renderFetchAllIcons()
   let success = 0
+  let failed = 0
+  let saveFailures = 0
   try {
-    for (let i = 0; i < targets.length; i++) {
-      const key = directoryKey(targets[i].url)
-      // 個別の解決やまとめて再試行と同じ行を同時に取りに行かせない (F16)
+    for (const [i, url] of targets.entries()) {
+      const current = findEntry(directory, url)
+      if (!current || (current.iconDataUrl && current.channelName)) continue
+      const key = directoryKey(url)
       if (resolvingKeys.has(key)) continue
       resolvingKeys.add(key)
       try {
         fetchAllIconsStatus.textContent = `取得中… (${i + 1}/${targets.length})`
-        // **チャンネル ID は要求しない**(plan.md の表: この経路は `{ channelId: false, icon: true }`)。
-        // **表記名は `want` に無い**ので、HTML を取れば ID を要求しなくても常に返る (007)
-        const result = await resolveChannelPage(targets[i].url, { channelId: false, icon: true })
-        // **待っている間に削除された行には書かない**(復活させない / F14)
-        if (!findEntry(directory, targets[i].url)) continue
-        let entryChanged = false
-        if (result.icon?.status === 'resolved') {
-          directory = upsertChannelIcon(directory, targets[i].url, result.icon.dataUrl)
-          entryChanged = true
+        // 同時にコメント返しを ON にした場合だけ、同じページから ID を保存する。
+        const page = resolveChannelPage(url, {
+          channelId: !current.channelId, icon: !current.iconDataUrl, name: !current.channelName,
+        })
+        bulkPages.set(key, page)
+        const { icon, name } = await page
+        const saved = await writeDirectory((rows) => {
+          const latest = findEntry(rows, url)
+          if (!latest) return rows
+          let next = rows
+          if (!latest.iconDataUrl && icon?.status === 'resolved') {
+            next = upsertChannelIcon(next, url, icon.dataUrl)
+          }
+          if (!latest.channelName && name) next = upsertChannelName(next, url, name)
+          return next
+        })
+        if (saved) success++
+        else {
+          const latest = findEntry(directory, url)
+          if (latest && (!latest.iconDataUrl || !latest.channelName)) failed++
         }
-        if (result.name) {
-          directory = upsertChannelName(directory, targets[i].url, result.name)
-          entryChanged = true
-        }
-        if (entryChanged) {
-          success++
-          // 1 件ごとに保存する(F15)。ここで保存しておけば、途中で画面を閉じても取れた分は残る
-          await saveDirectory(directory)
-          renderDirectory()
-        }
+      } catch (err) {
+        log.error('アイコンのまとめて取得で保存に失敗した:', err)
+        saveFailures++
+        failed++
       } finally {
+        bulkPages.delete(key)
         resolvingKeys.delete(key)
       }
     }
-    fetchAllIconsStatus.textContent =
-      success === targets.length
-        ? `${targets.length} 件取得しました`
-        : `${targets.length} 件中 ${success} 件取得しました(${targets.length - success} 件は失敗)`
-  } catch (err) {
-    // saveDirectory の失敗(クォータ超過等)をここで握る。**状態表示を「取得中…」のまま固めない** (F15)
-    log.error('アイコンのまとめて取得で保存に失敗した:', err)
-    fetchAllIconsStatus.textContent = `保存に失敗しました(${success} 件は取得済み)`
+    const skipped = targets.length - success - failed
+    fetchAllIconsStatus.textContent = failed || skipped
+      ? `${targets.length} 件中 ${success} 件取得しました(${failed} 件は失敗)` +
+        (saveFailures ? ` 保存に失敗した行は ${saveFailures} 件です` : '') +
+        (skipped ? ` ${skipped} 件は対象外です` : '')
+      : `${success} 件取得しました`
   } finally {
     bulkIconFetching = false
     renderDirectory()
@@ -834,8 +884,11 @@ function renderDirDetail(entry: DirectoryEntry | null, anyTestSendBusy = false):
   nicknameInput.placeholder = '(未設定 — ハンドルのまま)'
   registerFocusable(nicknameInput, key, 'nickname')
   nicknameInput.addEventListener('change', () => {
-    directory = upsertNickname(directory, entry.url, nicknameInput.value.trim())
-    void persistDirectory(`${displayHandle(entry)} の呼び名を保存した`)
+    const text = nicknameInput.value.trim()
+    void persistDirectory(
+      `${displayHandle(entry)} の呼び名を保存した`,
+      (rows) => upsertNickname(rows, entry.url, text), entry.url,
+    )
   })
   nicknameLabel.appendChild(nicknameInput)
   dirDetail.appendChild(nicknameLabel)
@@ -939,8 +992,10 @@ function renderDirDetail(entry: DirectoryEntry | null, anyTestSendBusy = false):
     invalidReason,
     currentTemplate,
     (text) => {
-      directory = upsertMessage(directory, entry.url, text)
-      void persistDirectory(`${displayHandle(entry)} の自由文を保存した`)
+      void persistDirectory(
+        `${displayHandle(entry)} の自由文を保存した`,
+        (rows) => upsertMessage(rows, entry.url, text), entry.url,
+      )
     },
     (reason) => {
       invalidReason = reason
@@ -955,8 +1010,10 @@ function renderDirDetail(entry: DirectoryEntry | null, anyTestSendBusy = false):
     commentInvalidReason,
     currentCommentTemplate,
     (text) => {
-      directory = upsertCommentMessage(directory, entry.url, text)
-      void persistDirectory(`${displayHandle(entry)} のコメント返し用の自由文を保存した`)
+      void persistDirectory(
+        `${displayHandle(entry)} のコメント返し用の自由文を保存した`,
+        (rows) => upsertCommentMessage(rows, entry.url, text), entry.url,
+      )
     },
     (reason) => {
       commentInvalidReason = reason
@@ -974,16 +1031,15 @@ function renderDirDetail(entry: DirectoryEntry | null, anyTestSendBusy = false):
   flagLabel.style.margin = '0'
   flagLabel.textContent = 'コメントに反応する'
   flag.addEventListener('change', () => {
-    directory = setReplyToComment(directory, entry.url, flag.checked)
-    void (async () => {
-      await persistDirectory(
-        `${displayHandle(entry)} のコメント返しを${flag.checked ? 'ON' : 'OFF'}にした`,
-      )
-      // **ON にしたときが解決の引き金** (AC17)。既に解決済みの行は取りに行かない
-      // (判定は `resolveEntryChannelId` の中。3 経路で条件をずらさない)。
-      // **アイコンも同じ取得に畳む**(007 AC14。取得は 1 回のまま増やさない)
-      if (flag.checked) await resolveEntryChannelId(entry.url, true)
-    })()
+    const checked = flag.checked
+    void persistDirectory(
+      `${displayHandle(entry)} のコメント返しを${checked ? 'ON' : 'OFF'}にした`,
+      (rows) => setReplyToComment(rows, entry.url, checked), entry.url,
+    ).then((saved) => {
+      if (saved && checked && findEntry(directory, entry.url)?.replyToComment) {
+        void resolveEntryChannelId(entry.url, true)
+      }
+    })
   })
   flagLabel.prepend(flag)
   flagRow.appendChild(flagLabel)
@@ -1058,9 +1114,10 @@ function renderDirDetail(entry: DirectoryEntry | null, anyTestSendBusy = false):
   remove.textContent = '削除'
   remove.title = '一覧から削除する'
   remove.addEventListener('click', () => {
-    directory = removeEntry(directory, entry.url)
-    selectedKey = null
-    void persistDirectory(`${displayHandle(entry)} を削除した`)
+    void persistDirectory(
+      `${displayHandle(entry)} を削除した`,
+      (rows) => removeEntry(rows, entry.url), entry.url,
+    )
   })
   dirDetail.appendChild(remove)
 
@@ -1262,12 +1319,15 @@ addEntry.addEventListener('click', () => {
   // **自由文は ＋ の欄から入れない** — 登録してから右ペインを選んで書く。
   // 「空欄で保存済みの自由文を消さない」ための分岐(003 の `shouldUpsertMessage`)も、
   // 入口が無くなったので要らない
-  directory = upsertNickname(directory, url, newNickname.value.trim())
-  newHandle.value = ''
-  newNickname.value = ''
-  // 新しく登録した行はすぐ書けるように選んでおく
-  selectedKey = directoryKey(url)
-  void persistDirectory('登録した')
+  const handle = newHandle.value
+  const nickname = newNickname.value
+  void persistDirectory('登録した', (rows) => upsertNickname(rows, url, nickname.trim())).then((saved) => {
+    if (!saved || newHandle.value !== handle || newNickname.value !== nickname) return
+    newHandle.value = ''
+    newNickname.value = ''
+    selectedKey = directoryKey(url)
+    renderDirectory()
+  })
 })
 
 for (const input of [newHandle, newNickname]) {
