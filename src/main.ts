@@ -46,8 +46,6 @@ import type { Config, RedirectEvent } from './types'
 declare const __BUILD_TIME__: string
 
 async function main(): Promise<void> {
-  let config: Config = await guardAsync('設定の読み込み', loadConfig, { ...DEFAULT_CONFIG })
-
   // **自分の配信のチャットでしか動かさない。**
   // ここを緩めると他人のチャットへ投稿する (2026-08-06 の事故)。設定変更後はページの再読み込みが要る。
   const scope = decideScope(location.hostname)
@@ -58,13 +56,27 @@ async function main(): Promise<void> {
 
   // `sync` → `local` の 1 度きりの移行は `loadDirectory` の中で走り、**成否はその中で 1 行出る**
   // (設定画面から先に開かれても同じログが出るように / plan.md R3)。
-  let directory: Directory = await guardAsync('呼び名辞書の読み込み', loadDirectory, [])
+  // 辞書・履歴を読めないときは起動を止める。空で続けると次の保存で全件を上書きする。
+  let directory: Directory = []
+  let directoryChanged = false
+  const stopDirectoryChanged = onDirectoryChanged((next) => {
+    directoryChanged = true
+    directory = next
+  })
 
   // **リロードをまたいで再投稿を止めるための土台。**
   // リダイレクトの通知はチャットに残り続けるため、開き直すたびに初期走査が拾い直す。
   // 抑止の記録をメモリだけに持っていると、そのたびに白紙に戻って再投稿していた (2026-08-06)。
   const streamId = guard('配信 ID の取得', () => currentStreamId(), '')
-  let postLog: PostLog = await guardAsync('投稿履歴の読み込み', loadPostLog, [])
+  let postLog: PostLog
+  try {
+    const loaded = await loadDirectory({ forUpdate: true })
+    if (!directoryChanged) directory = loaded
+    postLog = await loadPostLog()
+  } catch (err) {
+    stopDirectoryChanged()
+    throw err
+  }
   // 履歴は表示用で 200 件まで。**201 人目から先に返信した相手を忘れない**ように、別に覚えておく
   const replyLedger = createReplyLedger({ onError: (message, error) => log.warn(message, error) })
   await replyLedger.load(postLog)
@@ -106,10 +118,6 @@ async function main(): Promise<void> {
     },
   })
 
-  onDirectoryChanged((next) => {
-    directory = next
-  })
-
   // **「履歴を消す」を再読み込みなしで届ける** (AC14)。
   // ⚠ `chrome.storage.onChanged` は自分の書き込みでも発火する。投稿の経路は
   //    `selfEcho.remember(url)` → `postMessage` → `savePostLog` → `pin` の順で、
@@ -125,14 +133,23 @@ async function main(): Promise<void> {
     }
   })
 
+  // 起動中に届いた変更を、遅れて返った古い設定で上書きしない。
+  let config: Config = { ...DEFAULT_CONFIG }
+  let starting = true
+  let configChanged = false
   onConfigChanged((next) => {
+    configChanged = true
     config = next
+    if (starting) return
     // 手動トリガーの表示切り替えに、ページの再読み込みを要らなくする
     guard('手動トリガーの切り替え', () => syncManualTrigger(next.showManualTrigger), undefined)
     // コメント返しの ON / OFF も再読み込みなしで効かせる (AC1 / AC11)
     guard('コメント検知の切り替え', () => syncCommentDetector(next.commentReplyEnabled), undefined)
     log.info('設定を更新した', next)
   })
+  const loaded = await guardAsync('設定の読み込み', loadConfig, { ...DEFAULT_CONFIG })
+  if (!configChanged) config = loaded
+  starting = false
 
   /** この配信でこの相手に返礼済みか。済んでいればログを出して true */
   const alreadyReplied = (url: string): boolean => {
@@ -411,7 +428,7 @@ async function main(): Promise<void> {
     // フラグが ON でも `channelId` が空だと照合できない (AC17)
     commentReady: directory.filter((entry) => entry.replyToComment && entry.channelId).length,
     patterns: REDIRECT_TEXT_PATTERNS.length,
-    url: location.href,
+    url: location.origin + location.pathname,
   })
 }
 

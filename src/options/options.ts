@@ -111,6 +111,7 @@ const clearPostLogButton = el<HTMLButtonElement>('clearPostLog')
 // --- 呼び名の辞書 ---------------------------------------------------------
 
 let directory: Directory = []
+let directoryLoaded = false
 
 /**
  * テンプレート欄の**編集(未保存)に追従して**更新するもの (AC7 / AC8)。
@@ -1252,6 +1253,7 @@ function renderDirectory(): void {
 }
 
 addEntry.addEventListener('click', () => {
+  if (!directoryLoaded) return
   const url = normalizeChannelUrl(newHandle.value)
   if (!url) {
     setDirectoryStatus('チャンネルの @ハンドル または URL を入れてください')
@@ -1282,6 +1284,7 @@ dirFilterInput.addEventListener('input', () => {
 
 const stopDirectoryChanged = onDirectoryChanged((next) => {
   directory = next
+  directoryLoaded = true
   renderDirectory()
 })
 
@@ -1416,9 +1419,15 @@ save.addEventListener('click', () => {
 })
 
 const ready = Promise.all([
-  loadDirectory().then((loaded) => {
+  loadDirectory({ forUpdate: true }).then((loaded) => {
+    if (directoryLoaded) return // 読み込み中に届いた変更を優先する
     directory = loaded
+    directoryLoaded = true
     renderDirectory()
+  }, (err) => {
+    if (directoryLoaded) return
+    log.error('辞書の読み込みに失敗した:', err)
+    setDirectoryStatus('辞書を読み込めませんでした。設定画面を開き直してください')
   }),
   loadPostLog().then(renderPostLog),
   loadConfig().then(apply),

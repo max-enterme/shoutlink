@@ -465,7 +465,7 @@ export function normalizeDirectory(raw: unknown): Directory {
 
 /**
  * `sync` → `local` の移行の結果。**どちらの入口から走っても必ず 1 行ログに出す** (plan.md R3)。
- * ログは `migrateDirectoryToLocal` の中で出す — 辞書はチャット (`main.ts`) と設定画面
+ * ログは `migrateAndRead` の中で出す — 辞書はチャット (`main.ts`) と設定画面
  * (`options.ts`) の両方から読まれ、**設定画面を先に開けば移行はそちらで走る**ため。
  * 呼び出し側に任せると、その経路だけ無言になる。
  */
@@ -494,12 +494,17 @@ export type DirectoryMigration = {
  *   成立していない状態なので、`loadConfig` が黙って既定値を返すのと同じ扱いにしてある。
  */
 export async function migrateDirectoryToLocal(): Promise<DirectoryMigration> {
+  const { status, count, reason } = await migrateAndRead()
+  return { status, count, reason }
+}
+
+async function migrateAndRead() {
   const result = await runMigration()
   logMigration(result)
   return result
 }
 
-async function runMigration(): Promise<DirectoryMigration> {
+async function runMigration(): Promise<DirectoryMigration & { existing?: unknown }> {
   const local = getLocalStorageArea()
   const legacy = getStorageArea()
   if (!local) return { status: 'skipped', count: 0, reason: 'chrome.storage が無い' }
@@ -509,15 +514,22 @@ async function runMigration(): Promise<DirectoryMigration> {
   }
 
   try {
-    const stored = await local.get([STORAGE_KEY, MIGRATED_KEY])
-    if (stored?.[STORAGE_KEY] !== undefined) {
-      return { status: 'skipped', count: 0, reason: '既に local に辞書がある' }
+    const readLocal = async () => {
+      const stored = await local.get([STORAGE_KEY, MIGRATED_KEY])
+      if (stored?.[STORAGE_KEY] !== undefined) {
+        return { status: 'skipped', count: 0, reason: '既に local に辞書がある', existing: stored[STORAGE_KEY] } as const
+      }
+      if (stored?.[MIGRATED_KEY] !== undefined) {
+        return { status: 'skipped', count: 0, reason: '移行済み(引き継ぎは 1 度きり)' } as const
+      }
     }
-    if (stored?.[MIGRATED_KEY] !== undefined) {
-      return { status: 'skipped', count: 0, reason: '移行済み(引き継ぎは 1 度きり)' }
-    }
+    const existing = await readLocal()
+    if (existing) return existing
 
     const source = normalizeDirectory((await legacy.get(STORAGE_KEY))?.[STORAGE_KEY])
+    // 旧辞書を待つ間に別画面が移行を終えていれば、そちらの編集を残す。
+    const migrated = await readLocal()
+    if (migrated) return migrated
     await local.set({ [STORAGE_KEY]: source })
 
     // **フラグは辞書の書き込みが成功した後にだけ立てる。** 先に立てて辞書の書き込みが失敗すると、
@@ -559,12 +571,16 @@ function logMigration(result: DirectoryMigration): void {
   }
 }
 
-export async function loadDirectory(): Promise<Directory> {
+export async function loadDirectory(options: { forUpdate?: boolean } = {}): Promise<Directory> {
   const area = getLocalStorageArea()
   if (!area) return []
   // **設定画面から先に開かれる導線がある**(docs/users/install.md)ので、読み込みの度に通す。
   // 2 回目以降はフラグを見て何もしない
-  await migrateDirectoryToLocal()
+  const { existing, status, reason } = await migrateAndRead()
+  // 空のまま更新すると次の移行を塞ぐ。参照だけの呼び出しは従来どおり読み続ける。
+  if (options.forUpdate && status === 'failed') throw new Error(reason)
+  // 移行の判定で読み出した辞書を使い、アイコンを含む全件の二重取得を避ける。
+  if (existing !== undefined) return normalizeDirectory(existing)
   const stored = await area.get(STORAGE_KEY)
   return normalizeDirectory(stored?.[STORAGE_KEY])
 }
